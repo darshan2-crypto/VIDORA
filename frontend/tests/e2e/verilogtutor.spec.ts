@@ -151,8 +151,11 @@ test.describe('VIDORA Full-Stack End-to-End Integration', () => {
     await page.getByRole('button', { name: 'Check Answer' }).click();
     await expect(page.getByText(/Correct!|Not quite\./)).toBeVisible();
 
-    // Dedicated Learning Hub Study Notes tab (+ Add Note & PDF Upload/Preview/Export workflow)
+    // Dedicated Learning Hub Study Notes tab (+ Detailed Reference Study Notes, Add Note & PDF Upload/Preview/Export workflow)
     await page.getByRole('button', { name: /Study Notes/i }).first().click();
+    await expect(page.getByText(/Detailed Reference Study Notes:/i).first()).toBeVisible({ timeout: 10_000 });
+    await page.getByRole('button', { name: /Save Guide to My Notes/i }).click();
+    await expect(page.getByText(/Saved detailed module study guide/i).first()).toBeVisible({ timeout: 10_000 });
     await page.getByRole('button', { name: /Add Note/i }).click();
     await page.getByPlaceholder(/Note title/i).fill('Blocking vs Non-blocking Note');
     await page.getByPlaceholder(/Write your takeaway/i).fill('Use = in always @(*) and <= in always @(posedge clk).');
@@ -294,7 +297,8 @@ test.describe('VIDORA Full-Stack End-to-End Integration', () => {
     await expect(page.locator('.monaco-editor')).toContainText('temp =< -5', { timeout: 5_000 });
 
     await page.getByRole('button', { name: /Debug Assistant/i }).click();
-    await page.getByRole('button', { name: /Auto-Fix/i }).click();
+    await page.getByPlaceholder(/Ask AI to debug or edit/i).fill('correcting sign errors');
+    await page.getByRole('button', { name: 'Ask AI', exact: true }).click();
 
     await expect(page.getByRole('button', { name: /Re-Run Simulation/i })).toBeVisible({ timeout: 20_000 });
     await expect(page.locator('.monaco-editor')).toContainText('signed [7:0] temp');

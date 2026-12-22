@@ -518,3 +518,23 @@ def test_notes_pdf_export_upload_extract_and_user_isolation(client):
     multi_meta = extract_pdf_metadata_and_text(multi_pdf)
     assert multi_meta["pageCount"] >= 2
     assert "t_comb <= T_clk - t_setup" in multi_meta["extractedText"]
+
+
+def test_all_16_lessons_have_detailed_study_notes(client):
+    lessons_res = client.get("/api/lessons")
+    assert lessons_res.status_code == 200
+    lessons = lessons_res.json()["lessons"]
+    assert len(lessons) == 16
+
+    for item in lessons:
+        det_res = client.get(f"/api/lessons/{item['slug']}")
+        assert det_res.status_code == 200
+        notes = det_res.json()["content"].get("detailed_notes")
+        assert isinstance(notes, dict), f"Missing detailed_notes for {item['slug']}"
+        assert notes.get("title")
+        assert len(notes.get("summary_bullets", [])) >= 4
+        assert len(notes.get("table_headers", [])) >= 2
+        assert len(notes.get("table_rows", [])) >= 3
+        assert len(notes.get("design_checklist", [])) >= 3
+        assert notes.get("annotated_template", "").strip()
+

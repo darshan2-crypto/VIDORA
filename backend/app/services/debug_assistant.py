@@ -385,20 +385,186 @@ def analyze_compile_and_rtl(
     return diagnostics
 
 
+def _retype_signal_decl(
+    code: str,
+    sig: str,
+    from_kinds: Tuple[str, ...],
+    to_kind: str,
+    add_signed: bool = False,
+) -> Tuple[str, bool]:
+    """Safely retype or mark signed a single signal, splitting comma lists cleanly so neighbor signals are untouched."""
+    sig_esc = re.escape(sig)
+    changed = False
+
+    # 1. Handle ANSI/module header or standalone port lines like `output reg [3:0] sum`
+    if to_kind in ("wire", "reg", "logic"):
+        def _port_sub(m: re.Match) -> str:
+            nonlocal changed
+            prefix_dir = m.group(1)
+            cur_kind = (m.group(2) or "").strip()
+            cur_signed = (m.group(3) or "").strip()
+            width = (m.group(4) or "").strip()
+            name = m.group(5)
+            kind_ok = cur_kind in from_kinds or (cur_kind == "" and "" in from_kinds) or (add_signed and cur_signed != "signed")
+            if not kind_ok:
+                return m.group(0)
+            new_kind = to_kind if (cur_kind in from_kinds or (cur_kind == "" and "" in from_kinds)) else cur_kind
+            new_signed = "signed" if (add_signed or cur_signed == "signed") else ""
+            parts = [prefix_dir]
+            if new_kind:
+                parts.append(new_kind)
+            if new_signed:
+                parts.append(new_signed)
+            if width:
+                parts.append(width)
+            parts.append(name)
+            changed = True
+            return " ".join(parts)
+
+        code = re.sub(
+            rf"\b(output|input|inout)\b\s*(?:(wire|reg|logic)\s+)?(?:(signed)\s+)?(\[[^\]]+\]\s*)?\b({sig_esc})\b(?!\s*,)",
+            _port_sub,
+            code,
+        )
+        if changed:
+            return code, True
+
+    # 2. Scan module-body declaration lines (preserve comma-separated neighbor signals)
+    lines = code.splitlines(keepends=True)
+    for li, raw in enumerate(lines):
+        mc = re.match(r"^(.*?)(\s*//[^\r\n]*)?(\r?\n)?$", raw)
+        c_seg = mc.group(1) if mc else raw
+        c_cmt = (mc.group(2) or "") if mc else ""
+        c_eol = (mc.group(3) or "") if mc else ""
+
+        dm = re.match(
+            r"^([ \t]*)(?:(input|output|inout)\s+)?(reg|wire|logic|integer)\b(\s+signed)?(\s*\[[^\]]+\])?\s+([^;]+);\s*$",
+            c_seg,
+        )
+        if not dm or dm.group(2):
+            continue
+        indent = dm.group(1)
+        cur_kind = dm.group(3)
+        cur_signed = (dm.group(4) or "").strip()
+        width = (dm.group(5) or "").strip()
+        items = [it.strip() for it in dm.group(6).split(",") if it.strip()]
+        target_idx = -1
+        for idx_it, it in enumerate(items):
+            if re.match(rf"^({sig_esc})\b(?:\s*\[|\s*=|$)", it):
+                target_idx = idx_it
+                break
+        if target_idx == -1:
+            continue
+
+        kind_matches = cur_kind in from_kinds
+        needs_signed = add_signed and cur_signed != "signed"
+        if not kind_matches and not needs_signed:
+            continue
+
+        new_kind = to_kind if kind_matches else cur_kind
+        new_signed = "signed" if (add_signed or cur_signed == "signed") else ""
+        target_item = items[target_idx]
+
+        def _fmt_decl(k: str, s: str, w: str, body: str) -> str:
+            toks = [k]
+            if s and k != "integer":
+                toks.append(s)
+            if w and k != "integer":
+                toks.append(w)
+            toks.append(body)
+            return f"{indent}{' '.join(toks)};"
+
+        if len(items) == 1:
+            new_line = _fmt_decl(new_kind, new_signed, width, target_item) + c_cmt + c_eol
+            if new_line != raw:
+                lines[li] = new_line
+                return "".join(lines), True
+        else:
+            remaining = [it for k_i, it in enumerate(items) if k_i != target_idx]
+            kept_line = _fmt_decl(cur_kind, cur_signed, width, ", ".join(remaining)) + c_cmt + (c_eol or "\n")
+            split_line = _fmt_decl(new_kind, new_signed, width, target_item) + (c_eol or "\n")
+            lines[li] = kept_line + split_line
+            return "".join(lines), True
+
+    return code, changed
+
+
 def _apply_deterministic_rtl_fixes(
     file_path: str,
     content: str,
     compile_stderr: str,
     sim_stderr: str,
     user_question: str,
+    context_files: Optional[List[Dict[str, str]]] = None,
 ) -> Tuple[str, List[str]]:
-    """Build exact, deterministic, single-file patches for common Verilog compiler & RTL issues."""
+    """Build exact, deterministic, single-file patches for common Verilog compiler, testbench, signedness & RTL issues."""
     patched = content
     changes: List[str] = []
     q_lower = (user_question or "").lower()
+    ctx_files = context_files or []
     is_tb = "tb_" in file_path.lower() or "_tb" in file_path.lower() or "initial begin" in patched
 
-    # 0. Fix sign/operator typos (=< -> <=, => -> >=, =! -> !=, and '=' inside if/while conditions)
+    # 00. Clean invisible/Unicode copy-paste characters (BOM, smart quotes, Unicode minus) & common keyword typos
+    cleaned_unicode = (
+        patched.replace("\ufeff", "")
+        .replace("\u200b", "")
+        .replace("\u00a0", " ")
+        .replace("\u2018", "'")
+        .replace("\u2019", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+        .replace("\u2212", "-")
+        .replace("\u2013", "-")
+        .replace("\u2014", "-")
+    )
+    if cleaned_unicode != patched:
+        patched = cleaned_unicode
+        changes.append("Normalized Unicode quotes, dashes/minus signs, or invisible whitespace to ASCII.")
+
+    kw_typos: Tuple[Tuple[str, str, str], ...] = (
+        (r"['`]\s*timescal\b", "`timescale", "`timescale"),
+        (r"'\s*timescale\b", "`timescale", "`timescale"),
+        (r"\bmoduel\b", "module", "module"),
+        (r"\bendmoduel\b", "endmodule", "endmodule"),
+        (r"\bend\s+module\b", "endmodule", "endmodule"),
+        (r"\bend\s+case\b", "endcase", "endcase"),
+        (r"\balwyas\b", "always", "always"),
+        (r"\bbegni\b|\bbeign\b", "begin", "begin"),
+        (r"\bwrie\b|\bwier\b", "wire", "wire"),
+        (r"\brge\b", "reg", "reg"),
+        (r"\bassgin\b|\basgin\b", "assign", "assign"),
+        (r"\binital\b|\bintial\b", "initial", "initial"),
+        (r"\bposedeg\b|\bposdge\b", "posedge", "posedge"),
+        (r"\bnegedeg\b|\bnegdge\b", "negedge", "negedge"),
+        (r"\bendcas\b", "endcase", "endcase"),
+        (r"\bparamter\b", "parameter", "parameter"),
+        (r"\blocaparam\b", "localparam", "localparam"),
+        (r"\$finsih\b", "$finish", "$finish"),
+        (r"\$dumvars\b", "$dumpvars", "$dumpvars"),
+        (r"\$dumfile\b", "$dumpfile", "$dumpfile"),
+        (r"\$dispay\b|\$dispaly\b", "$display", "$display"),
+    )
+    fixed_kw_names: List[str] = []
+    kw_lines = patched.splitlines(keepends=True)
+    for ki, raw_kw in enumerate(kw_lines):
+        m_kc = re.match(r"^(.*?)(\s*//[^\r\n]*)?(\r?\n)?$", raw_kw)
+        k_seg = m_kc.group(1) if m_kc else raw_kw
+        k_cmt = (m_kc.group(2) or "") if m_kc else ""
+        k_eol = (m_kc.group(3) or "") if m_kc else ""
+        k_new = k_seg
+        for pat, rep, label in kw_typos:
+            k_sub, k_cnt = re.subn(pat, rep, k_new)
+            if k_cnt > 0:
+                k_new = k_sub
+                if label not in fixed_kw_names:
+                    fixed_kw_names.append(label)
+        if k_new != k_seg:
+            kw_lines[ki] = k_new + k_cmt + k_eol
+    if fixed_kw_names:
+        patched = "".join(kw_lines)
+        changes.append("Corrected Verilog keyword/system-task typo(s): " + ", ".join(fixed_kw_names) + ".")
+
+    # 0. Fix sign/operator typos (=<, = <, < =, <== -> <= ; =>, = >, > = -> >= ; =! -> != in conditions ; '=' in if/while)
     op_lines = patched.splitlines(keepends=True)
     op_changed = False
     fixed_op_notes: set[str] = set()
@@ -410,26 +576,37 @@ def _apply_deterministic_rtl_fixes(
         eol_seg = (m_cmt.group(3) or "") if m_cmt else ""
 
         updated_seg = code_seg
-        if "=<" in updated_seg:
-            updated_seg = updated_seg.replace("=<", "<=")
-            fixed_op_notes.add("Corrected '=<' operator typo to '<='.")
-        if re.search(r"[a-zA-Z0-9_\])]\s*=>\s*[a-zA-Z0-9_(\-']", updated_seg):
-            updated_seg = updated_seg.replace("=>", ">=")
-            fixed_op_notes.add("Corrected '=>' operator typo to '>='.")
-        if "=!" in updated_seg:
-            updated_seg = updated_seg.replace("=!", "!=")
-            fixed_op_notes.add("Corrected '=!' operator typo to '!='.")
+        if re.search(r"=\s*<", updated_seg):
+            updated_seg = re.sub(r"=\s*<", "<=", updated_seg)
+            fixed_op_notes.add("Corrected '=<' / '= <' operator typo to '<='.")
+        if "<==" in updated_seg and "<===" not in updated_seg:
+            updated_seg = re.sub(r"<==(?!=)", "<=", updated_seg)
+            fixed_op_notes.add("Corrected '<==' operator typo to '<='.")
+        if re.search(r"([a-zA-Z0-9_\])'])\s*<\s+=\s*([a-zA-Z0-9_(\-'{\[])", updated_seg):
+            updated_seg = re.sub(r"([a-zA-Z0-9_\])'])\s*<\s+=\s*([a-zA-Z0-9_(\-'{\[])", r"\1 <= \2", updated_seg)
+            fixed_op_notes.add("Corrected spaced '< =' operator to '<='.")
+        if re.search(r"[a-zA-Z0-9_\])]\s*=\s*>\s*[a-zA-Z0-9_(\-']", updated_seg):
+            updated_seg = re.sub(r"=\s*>", ">=", updated_seg)
+            fixed_op_notes.add("Corrected '=>' / '= >' operator typo to '>='.")
+        if re.search(r"([a-zA-Z0-9_\])'])\s*>\s+=\s*([a-zA-Z0-9_(\-'{\[])", updated_seg):
+            updated_seg = re.sub(r"([a-zA-Z0-9_\])'])\s*>\s+=\s*([a-zA-Z0-9_(\-'{\[])", r"\1 >= \2", updated_seg)
+            fixed_op_notes.add("Corrected spaced '> =' operator to '>='.")
 
-        # Fix single '=' inside if (...) / else if (...) / while (...) -> '=='
+        # Fix single '=' and '=!' inside if (...) / else if (...) / while (...) / wait (...) / case (...)
         def _fix_cond_eq(cm: re.Match) -> str:
             inner = cm.group(2)
-            fixed_inner = re.sub(r"(?<![!<>=])=(?![=])", "==", inner)
-            if fixed_inner != inner:
+            fixed_inner = inner
+            if "=!" in fixed_inner:
+                fixed_inner = fixed_inner.replace("=!", "!=")
+                fixed_op_notes.add("Corrected '=!' condition operator typo to '!='.")
+            fixed_eq = re.sub(r"(?<![!<>=])=(?![=])", "==", fixed_inner)
+            if fixed_eq != fixed_inner:
                 fixed_op_notes.add("Changed assignment '=' inside condition to equality '=='.")
+                fixed_inner = fixed_eq
             return f"{cm.group(1)}{fixed_inner}{cm.group(3)}"
 
         updated_seg = re.sub(
-            r"\b((?:else\s+)?(?:if|while)\s*\()([^()]+)(\))",
+            r"\b((?:else\s+)?(?:if|while|wait|case[xz]?)\s*\()([^()]+)(\))",
             _fix_cond_eq,
             updated_seg,
         )
@@ -440,14 +617,69 @@ def _apply_deterministic_rtl_fixes(
         patched = "".join(op_lines)
         changes.extend(sorted(fixed_op_notes))
 
+    # 0a. Fix control-header syntax mistakes (always posedge clk, missing 'or' in sensitivity list, else (cond), stray ';')
+    ctrl_lines = patched.splitlines(keepends=True)
+    ctrl_changed = False
+    ctrl_notes: set[str] = set()
+    for ci_l, raw_cl in enumerate(ctrl_lines):
+        m_cc = re.match(r"^(.*?)(\s*//[^\r\n]*)?(\r?\n)?$", raw_cl)
+        c_seg = m_cc.group(1) if m_cc else raw_cl
+        c_cmt = (m_cc.group(2) or "") if m_cc else ""
+        c_eol = (m_cc.group(3) or "") if m_cc else ""
+        c_new = c_seg
+
+        if re.match(r"^\s*endmodule\s*;\s*$", c_new):
+            c_new = re.sub(r"\bendmodule\s*;", "endmodule", c_new)
+            ctrl_notes.add("Removed illegal semicolon after 'endmodule'.")
+
+        if re.match(r"^\s*always\s+(?:pos|neg)edge\s+[a-zA-Z_]\w*", c_new):
+            c_new = re.sub(
+                r"^(\s*always)\s+((?:(?:pos|neg)edge\s+[a-zA-Z_]\w*(?:\s+(?:or|,)\s*)?)+)(.*)$",
+                lambda m: f"{m.group(1)} @({m.group(2).strip()}) {m.group(3)}".rstrip(),
+                c_new,
+            )
+            ctrl_notes.add("Added missing '@(...)' sensitivity wrapper on 'always' block.")
+
+        if re.match(r"^\s*(?:always(?:_ff|_comb|_latch)?(?:\s*@\s*(?:\([^)]*\)|\*))?|initial|else)\s*;\s*$", c_new):
+            c_new = re.sub(r";\s*$", "", c_new)
+            ctrl_notes.add("Removed stray ';' right after procedural/else header.")
+
+        sens_m = re.search(r"(@\s*\()([^)]+)(\))", c_new)
+        if sens_m and "edge" in sens_m.group(2):
+            fixed_sens, s_cnt = re.subn(
+                r"\b((?:pos|neg)edge\s+[a-zA-Z_]\w*)\s+(?!(?:or)\b)((?:pos|neg)edge\b)",
+                r"\1 or \2",
+                sens_m.group(2),
+            )
+            if s_cnt > 0:
+                c_new = c_new[:sens_m.start(2)] + fixed_sens + c_new[sens_m.end(2):]
+                ctrl_notes.add("Inserted missing 'or' separator inside edge sensitivity list.")
+
+        if re.match(r"^\s*(?:end\s+)?else\s+\(", c_new):
+            c_new = re.sub(r"\belse\s+\(", "else if (", c_new, count=1)
+            ctrl_notes.add("Replaced invalid 'else (...)' with 'else if (...)'.")
+
+        if c_new != c_seg:
+            ctrl_lines[ci_l] = c_new + c_cmt + c_eol
+            ctrl_changed = True
+    if ctrl_changed:
+        patched = "".join(ctrl_lines)
+        changes.extend(sorted(ctrl_notes))
+
     # 0b. Add missing 'signed' keyword for signals compared with negative numbers / < 0 or assigned negative literals
     clean_no_cmt = re.sub(r'("(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/)', " ", patched)
     signed_candidates: set[str] = set()
-    for nm in re.finditer(r"\b([a-zA-Z_]\w*)\s*(?:<|<=|>|>=|==|!=)\s*-\s*\d+|\b([a-zA-Z_]\w*)\s*<\s*0\b", clean_no_cmt):
-        cand_sig = nm.group(1) or nm.group(2)
+    for nm in re.finditer(
+        r"\b([a-zA-Z_]\w*)\s*(?:<|<=|>|>=|==|!=)\s*-\s*\d+|\b-\s*\d+\s*(?:<|<=|>|>=|==|!=)\s*([a-zA-Z_]\w*)|\b([a-zA-Z_]\w*)\s*<\s*0\b|\b0\s*>\s*([a-zA-Z_]\w*)",
+        clean_no_cmt,
+    ):
+        cand_sig = nm.group(1) or nm.group(2) or nm.group(3) or nm.group(4)
         if cand_sig:
             signed_candidates.add(cand_sig)
-    for nm in re.finditer(r"(?:^|[;\n]|begin|else)\s*(?:if\s*\([^)]*\)\s*)?(?:assign\s+)?([a-zA-Z_]\w*)\s*(?:<=|(?<![!<>=])=(?![=]))\s*-\s*\d+\b", clean_no_cmt):
+    for nm in re.finditer(
+        r"(?:^|[;\n]|begin|else)\s*(?:if\s*\([^)]*\)\s*)?(?:assign\s+)?([a-zA-Z_]\w*)\s*(?:<=|(?<![!<>=])=(?![=]))\s*-\s*\d+\b",
+        clean_no_cmt,
+    ):
         cand_sig = nm.group(1)
         if cand_sig and cand_sig not in ("parameter", "localparam", "integer"):
             signed_candidates.add(cand_sig)
@@ -455,14 +687,38 @@ def _apply_deterministic_rtl_fixes(
     for sig_s in sorted(signed_candidates):
         if re.search(rf"\bsigned\b[^;,\n]*\b{re.escape(sig_s)}\b", patched):
             continue
-        new_s, sc = re.subn(
-            rf"\b((?:input|output|inout)(?:\s+(?:wire|reg|logic))?|(?:wire|reg|logic))\s+(?!signed\b)(\[[^\]]+\]\s*)?\b({re.escape(sig_s)})\b",
-            lambda m: f"{m.group(1)} signed {m.group(2) or ''}{m.group(3)}",
-            patched,
-        )
-        if sc > 0 and new_s != patched:
+        new_s, s_did = _retype_signal_decl(patched, sig_s, ("reg", "wire", "logic"), "reg", add_signed=True)
+        if not s_did:
+            new_s, sc = re.subn(
+                rf"\b((?:input|output|inout)(?:\s+(?:wire|reg|logic))?|(?:wire|reg|logic))\s+(?!signed\b)(\[[^\]]+\]\s*)?\b({re.escape(sig_s)})\b",
+                lambda m: f"{m.group(1)} signed {m.group(2) or ''}{m.group(3)}",
+                patched,
+            )
+            s_did = sc > 0 and new_s != patched
+        if s_did and new_s != patched:
             patched = new_s
             changes.append(f"Added missing 'signed' modifier to '{sig_s}' for negative/signed arithmetic.")
+
+    # 0b-bis. Fix unsigned reg countdown loop trap (`reg [N:0] i; ... for (i = ...; i >= 0; i = i - 1)`) -> `integer i;`
+    for lm in re.finditer(r"\bfor\s*\(\s*([a-zA-Z_]\w*)\s*=[^;]+;\s*\1\s*>=\s*0\s*;\s*\1\s*=\s*\1\s*-\s*1\b", clean_no_cmt):
+        lvar = lm.group(1)
+        if re.search(rf"\breg\b(?!\s+signed\b)\s*(?:\[[^\]]+\]\s*)?[^;]*\b{re.escape(lvar)}\b", patched):
+            new_lp, lp_did = _retype_signal_decl(patched, lvar, ("reg", "logic", "wire"), "integer")
+            if lp_did and new_lp != patched:
+                patched = new_lp
+                changes.append(f"Converted unsigned countdown loop variable '{lvar}' to signed 'integer' to avoid infinite loop.")
+
+    # 0b-ter. Hoist SystemVerilog `for (int i = ...)` in `.v` Verilog-2005 files
+    if not file_path.lower().endswith(".sv"):
+        for_int_vars = list(dict.fromkeys(re.findall(r"\bfor\s*\(\s*int\s+([a-zA-Z_]\w*)\b", patched)))
+        if for_int_vars:
+            for fv in for_int_vars:
+                patched = re.sub(rf"\bfor\s*\(\s*int\s+{re.escape(fv)}\b", f"for ({fv}", patched)
+                if not re.search(rf"\b(?:integer|genvar|reg|int)\b[^;]*\b{re.escape(fv)}\b", patched):
+                    mod_hdr_end = re.search(r"\bmodule\s+\w+[\s\S]*?\);\s*\n|\bmodule\s+\w+\s*;\s*\n", patched)
+                    if mod_hdr_end:
+                        patched = patched[:mod_hdr_end.end()] + f"    integer {fv};\n" + patched[mod_hdr_end.end():]
+            changes.append(f"Converted SystemVerilog 'for (int ...)' loop variable(s) ({', '.join(for_int_vars)}) to Verilog-2005 'integer'.")
 
     # 0c. Fix ANSI module port list & parameter list separators (replace ';' with ',', add missing ',' between ports, remove stray trailing ',' or ';' before ');')
     port_lines = patched.splitlines(keepends=True)
@@ -709,65 +965,40 @@ def _apply_deterministic_rtl_fixes(
     if semi_changed:
         patched = "".join(s_lines)
 
-    # 1. Fix wire -> reg when signal is not a valid l-value (single or comma-separated decls)
+    # 1. Fix wire -> reg when signal is not a valid l-value (splitting comma-separated decls cleanly)
     for m in re.finditer(r"error:\s*([a-zA-Z_]\w*)\s+is not a valid l-value", compile_stderr, re.IGNORECASE):
         sig = m.group(1)
-        new_code, cnt = re.subn(
-            rf"\b(output\s+)wire(\s*(?:\[[^\]]+\]\s*)?(?:[a-zA-Z_]\w*\s*,\s*)*\b{re.escape(sig)}\b)",
-            r"\1reg\2",
-            patched,
-        )
-        if cnt == 0:
-            new_code, cnt = re.subn(
-                rf"\bwire(\s*(?:\[[^\]]+\]\s*)?(?:[a-zA-Z_]\w*\s*,\s*)*\b{re.escape(sig)}\b)",
-                r"reg\1",
-                patched,
-            )
-        if cnt == 0:
+        new_code, did = _retype_signal_decl(patched, sig, ("wire",), "reg")
+        if not did:
             new_code, cnt = re.subn(
                 rf"\b(output\s+)(?!reg\b|wire\b|logic\b)(\[[^\]]+\]\s*)?({re.escape(sig)}\b)",
                 r"\1reg \2\3",
                 patched,
             )
-        if cnt > 0 and new_code != patched:
+            did = cnt > 0 and new_code != patched
+        if did and new_code != patched:
             patched = new_code
             changes.append(f"Changed '{sig}' from wire to reg for procedural assignment.")
 
     # 2. Fix reg -> wire when driven by continuous assign or DUT output port primitive
-    reg_cont_sigs = {
-        m.group(1)
-        for m in re.finditer(
-            r"error:\s*(?:Variable\s+([a-zA-Z_]\w*)\s+cannot be driven by continuous|reg\s+([a-zA-Z_]\w*);?\s+cannot be driven by primitives or continuous)",
-            compile_stderr,
-            re.IGNORECASE,
-        )
-        for _ in [0]
-        if (m.group(1) or m.group(2))
-    }
-    for reg_m in re.finditer(
-        r"error:\s*(?:Variable\s+([a-zA-Z_]\w*)\s+cannot be driven by continuous|reg\s+([a-zA-Z_]\w*);?\s+cannot be driven by primitives or continuous)",
-        compile_stderr,
-        re.IGNORECASE,
-    ):
-        sig = reg_m.group(1) or reg_m.group(2)
-        if not sig:
-            continue
-        new_code, cnt = re.subn(
-            rf"\b(output\s+)reg(\s*(?:\[[^\]]+\]\s*)?(?:[a-zA-Z_]\w*\s*,\s*)*\b{re.escape(sig)}\b)",
-            r"\1wire\2",
-            patched,
-        )
-        if cnt == 0:
-            new_code, cnt = re.subn(
-                rf"\breg(\s*(?:\[[^\]]+\]\s*)?(?:[a-zA-Z_]\w*\s*,\s*)*\b{re.escape(sig)}\b)",
-                r"wire\1",
-                patched,
+    reg_cont_sigs = sorted(
+        {
+            (m.group(1) or m.group(2))
+            for m in re.finditer(
+                r"error:\s*(?:Variable\s+([a-zA-Z_]\w*)\s+cannot be driven by continuous|reg\s+([a-zA-Z_]\w*);?\s+cannot be driven by primitives or continuous)",
+                compile_stderr,
+                re.IGNORECASE,
             )
-        if cnt > 0 and new_code != patched:
+            if (m.group(1) or m.group(2))
+        }
+    )
+    for sig in reg_cont_sigs:
+        new_code, did = _retype_signal_decl(patched, sig, ("reg",), "wire")
+        if did and new_code != patched:
             patched = new_code
             changes.append(f"Changed '{sig}' from reg to wire for continuous/port assignment.")
 
-    # 2a. Fix 'elseif' typo and trailing comma in module instantiations (e.g. 'dut (.a(a), );')
+    # 2a. Fix 'elseif' typo, unnamed procedural block decls, and trailing comma in module instantiations (e.g. 'dut (.a(a), );')
     new_elseif, ei_cnt = re.subn(r"\belseif\b", "else if", patched)
     if ei_cnt > 0 and new_elseif != patched:
         patched = new_elseif
@@ -776,6 +1007,15 @@ def _apply_deterministic_rtl_fixes(
     if inst_cnt > 0 and new_inst != patched:
         patched = new_inst
         changes.append("Removed stray trailing comma before closing ');' in module instantiation.")
+    if "variable declaration in unnamed block" in compile_stderr.lower():
+        patched_blk, blk_cnt = re.subn(
+            r"(\b(?:initial|always(?:\s*@\s*(?:\([^)]*\)|\*))?)\s+begin)\s*(\r?\n(?:\s*//[^\n]*\n)*\s*(?:reg|wire|integer|localparam|parameter)\b)",
+            r"\1 : tb_blk\2",
+            patched,
+        )
+        if blk_cnt > 0 and patched_blk != patched:
+            patched = patched_blk
+            changes.append("Named unnamed procedural block ('begin : tb_blk') so local declarations compile in Verilog-2005.")
 
     # 2a-bis. Remove illegal 'assign' keyword inside procedural always / initial blocks
     p_lines = patched.splitlines(keepends=True)
@@ -846,20 +1086,124 @@ def _apply_deterministic_rtl_fixes(
                         patched = cleaned
                         changes.append(f"Removed leftover dummy declaration 'reg {sym};'.")
 
-    # 3. Declare undeclared signal inside module (skip symbols referenced as $dumpvars hierarchy roots)
-    for m in re.finditer(r"Unable to bind wire/reg/memory\s+`([a-zA-Z_]\w*)'", compile_stderr, re.IGNORECASE):
-        sig = m.group(1)
+    # 2c. Context-aware DUT module-type and port-name typo repair using project context_files
+    project_mods: Dict[str, dict] = {}
+    for pf in [{"path": file_path, "content": patched}] + ctx_files:
+        sig_info = _extract_module_signature(pf.get("content") or "")
+        if sig_info and sig_info.get("name"):
+            project_mods[sig_info["name"]] = sig_info
+
+    for um in re.finditer(r"error:\s*Unknown module (?:type|name):?\s*[`'\"]*([a-zA-Z_]\w*)[`'\"]*", compile_stderr, re.IGNORECASE):
+        bad_mod = um.group(1)
+        cand_names = [mn for mn in project_mods.keys() if mn != bad_mod]
+        if cand_names:
+            norm_map = {re.sub(r"_", "", c).lower(): c for c in cand_names}
+            good_mod = norm_map.get(re.sub(r"_", "", bad_mod).lower())
+            if not good_mod:
+                close = difflib.get_close_matches(bad_mod, cand_names, n=1, cutoff=0.55)
+                good_mod = close[0] if close else None
+            if not good_mod and is_tb:
+                dut_cands = [mn for mn in cand_names if not mn.lower().startswith("tb_") and not mn.lower().endswith("_tb")]
+                if len(dut_cands) == 1:
+                    good_mod = dut_cands[0]
+            if good_mod:
+                new_mod_code, mc_cnt = re.subn(
+                    rf"\b{re.escape(bad_mod)}\b(?=\s+(?:#\s*\([^)]*\)\s*)?[a-zA-Z_]\w*\s*\()",
+                    good_mod,
+                    patched,
+                )
+                if mc_cnt > 0 and new_mod_code != patched:
+                    patched = new_mod_code
+                    changes.append(f"Corrected misspelled module instantiation '{bad_mod}' to '{good_mod}'.")
+
+    for pm_err in re.finditer(
+        r"error:\s*(?:port\s+[`'\"]+([a-zA-Z_]\w*)[`'\"]+\s+(?:is not a port|of module\s+[`'\"]*([a-zA-Z_]\w*)[`'\"]*\s+does not exist)|module\s+[`'\"]*([a-zA-Z_]\w*)[`'\"]*\s+does not have a port named\s+[`'\"]*([a-zA-Z_]\w*)[`'\"]*)",
+        compile_stderr,
+        re.IGNORECASE,
+    ):
+        bad_p = pm_err.group(1) or pm_err.group(4)
+        mod_hint = pm_err.group(2) or pm_err.group(3)
+        if not bad_p:
+            continue
+        search_sigs = [project_mods[mod_hint]] if (mod_hint and mod_hint in project_mods) else list(project_mods.values())
+        all_port_names: List[str] = []
+        for ss in search_sigs:
+            for sp in ss.get("ports", []):
+                if sp.get("name") and sp["name"] not in all_port_names:
+                    all_port_names.append(sp["name"])
+        if all_port_names:
+            norm_p = {p.lower(): p for p in all_port_names}
+            good_p = norm_p.get(bad_p.lower())
+            if not good_p:
+                close_p = difflib.get_close_matches(bad_p, all_port_names, n=1, cutoff=0.55)
+                good_p = close_p[0] if close_p else None
+            if good_p and good_p != bad_p:
+                new_p_code, pc_cnt = re.subn(rf"\.\s*{re.escape(bad_p)}\s*\(", f".{good_p}(", patched)
+                if pc_cnt > 0 and new_p_code != patched:
+                    patched = new_p_code
+                    changes.append(f"Fixed misspelled port connection '.{bad_p}(...)' to '.{good_p}(...)'.")
+
+    # Static instantiation audit against known project_mods (catches misspelled ports & reg-on-output even on pass 1)
+    for mod_nm, mod_meta in project_mods.items():
+        port_map = {sp["name"]: sp for sp in mod_meta.get("ports", []) if sp.get("name")}
+        if not port_map:
+            continue
+        valid_ports = list(port_map.keys())
+        for inst_m in re.finditer(
+            rf"\b{re.escape(mod_nm)}\b\s+(?:#\s*\([^;]*\)\s*)?[a-zA-Z_]\w*\s*\(([\s\S]*?)\)\s*;",
+            patched,
+        ):
+            conns_blk = inst_m.group(1)
+            for conn_m in re.finditer(r"\.\s*([a-zA-Z_]\w*)\s*\(\s*([a-zA-Z_]\w*)\s*\)", conns_blk):
+                p_used, sig_bound = conn_m.group(1), conn_m.group(2)
+                resolved_p = p_used
+                if p_used not in port_map:
+                    norm_vp = {p.lower(): p for p in valid_ports}
+                    cand_p = norm_vp.get(p_used.lower())
+                    if not cand_p:
+                        cp = difflib.get_close_matches(p_used, valid_ports, n=1, cutoff=0.55)
+                        cand_p = cp[0] if cp else None
+                    if cand_p and cand_p != p_used:
+                        new_p_code, pc_cnt = re.subn(rf"\.\s*{re.escape(p_used)}\s*\(", f".{cand_p}(", patched)
+                        if pc_cnt > 0 and new_p_code != patched:
+                            patched = new_p_code
+                            resolved_p = cand_p
+                            changes.append(f"Fixed misspelled port connection '.{p_used}(...)' to '.{cand_p}(...)'.")
+                if resolved_p in port_map and port_map[resolved_p].get("dir") != "input":
+                    new_w, did_w = _retype_signal_decl(patched, sig_bound, ("reg",), "wire")
+                    if did_w and new_w != patched:
+                        patched = new_w
+                        changes.append(f"Changed DUT output wire '{sig_bound}' from reg to wire.")
+
+    # 3. Declare undeclared signal inside module (skip $dumpvars roots, infer width & wire/reg from context)
+    undecl_sigs: List[str] = []
+    for m in re.finditer(r"(?:Unable to bind wire/reg/memory|Variable|Signal|Identifier)\s+[`'\"]*([a-zA-Z_]\w*)[`'\"]*", compile_stderr, re.IGNORECASE):
+        s_nm = m.group(1)
+        if s_nm not in undecl_sigs:
+            undecl_sigs.append(s_nm)
+    for sig in undecl_sigs:
         if sig in dumpvars_fixed_syms or re.search(rf"\$dumpvars\s*\([^;]*\b{re.escape(sig)}\b", patched):
             continue
         if not re.search(rf"\b(?:wire|reg|logic|integer)\b[^;]*\b{re.escape(sig)}\b", patched):
-            kind = "wire" if re.search(rf"\bassign\s+{re.escape(sig)}\b", patched) else "reg"
-            mod_hdr_end = re.search(r"\bmodule\s+\w+[\s\S]*?\);\s*\n", patched)
-            if not mod_hdr_end:
-                mod_hdr_end = re.search(r"\bmodule\s+\w+\s*;\s*\n", patched)
+            inferred_width = ""
+            inferred_kind = "wire" if re.search(rf"\bassign\s+{re.escape(sig)}\b", patched) else "reg"
+            for bm in re.finditer(rf"\.\s*([a-zA-Z_]\w*)\s*\(\s*{re.escape(sig)}\s*\)", patched):
+                p_name = bm.group(1)
+                for mod_info in project_mods.values():
+                    for p_meta in mod_info.get("ports", []):
+                        if p_meta.get("name") == p_name:
+                            if p_meta.get("width"):
+                                inferred_width = p_meta["width"] + " "
+                            if p_meta.get("dir") != "input":
+                                inferred_kind = "wire"
+                            elif is_tb:
+                                inferred_kind = "reg"
+                            break
+            mod_hdr_end = re.search(r"\bmodule\s+\w+[\s\S]*?\);\s*\n|\bmodule\s+\w+\s*;\s*\n", patched)
             if mod_hdr_end:
                 idx = mod_hdr_end.end()
-                patched = patched[:idx] + f"    {kind} {sig};\n" + patched[idx:]
-                changes.append(f"Declared missing signal '{kind} {sig};'.")
+                patched = patched[:idx] + f"    {inferred_kind} {inferred_width}{sig};\n" + patched[idx:]
+                changes.append(f"Declared missing signal '{inferred_kind} {inferred_width}{sig};'.")
 
     # 4. Fix blocking '=' in sequential always/always_ff @(posedge/negedge)
     if not is_tb:
@@ -932,8 +1276,12 @@ def _apply_deterministic_rtl_fixes(
         patched = "`timescale 1ns/1ps\n" + patched
         changes.append("Added `timescale 1ns/1ps directive.")
 
-    # 6. Add missing $dumpfile/$dumpvars in testbench if missing and requested or running Auto-Fix
-    if is_tb and ("dump" in q_lower or "waveform" in q_lower or "vcd" in q_lower or "fix" in q_lower or "diagnose" in q_lower) and "$dumpfile" not in patched:
+    # 6. Add missing $dumpfile/$dumpvars in testbench if missing and requested or running Auto-Fix / Ask AI repair
+    tb_repair_intent = (
+        not q_lower.strip()
+        or any(k in q_lower for k in ("dump", "waveform", "vcd", "fix", "diagnose", "correct", "repair", "error", "solve", "debug", "testbench"))
+    )
+    if is_tb and tb_repair_intent and "$dumpfile" not in patched:
         mod_m = re.search(r"\bmodule\s+([a-zA-Z_]\w*)\b", patched)
         tb_name = mod_m.group(1) if mod_m else "tb_top"
         init_m = re.search(r"\binitial\s+begin\b[^\n]*\n", patched)
@@ -943,7 +1291,7 @@ def _apply_deterministic_rtl_fixes(
             changes.append(f'Added $dumpfile("dump.vcd") and $dumpvars(0, {tb_name}).')
 
     # 7. Add missing $finish cleanly at the matching end of the testbench initial begin block
-    if is_tb and "$finish" not in patched and "$stop" not in patched and ("finish" in q_lower or "timeout" in sim_stderr.lower() or "always #" in patched or "fix" in q_lower):
+    if is_tb and "$finish" not in patched and "$stop" not in patched and (tb_repair_intent or "finish" in q_lower or "timeout" in sim_stderr.lower() or "always #" in patched):
         init_m = re.search(r"\binitial\s+begin\b", patched)
         if init_m:
             depth = 1
@@ -961,7 +1309,59 @@ def _apply_deterministic_rtl_fixes(
                 patched = patched[:insert_at] + "        $finish;\n    " + patched[insert_at:]
                 changes.append("Inserted $finish; before end of testbench initial block.")
 
-    # 8. Balance begin/end blocks: missing 'begin' before indented multi-statement blocks OR missing/stray 'end'
+    # 7b. Initialize uninitialized clock toggles in testbenches (`always #5 clk = ~clk;` without `clk = 0;`)
+    if is_tb:
+        for cm_clk in re.finditer(r"\balways\s*#\s*\d+(?:\.\d+)?\s+([a-zA-Z_]\w*)\s*(?:<=|=)\s*[~!]\s*\1\s*;", patched):
+            clk_sig = cm_clk.group(1)
+            has_init_clk = bool(re.search(rf"\b{re.escape(clk_sig)}\s*(?:<=|=)\s*[01']", re.sub(r"\balways\s*#[^\n;]+;", "", patched)))
+            if not has_init_clk:
+                init_m_clk = re.search(r"\binitial\s+begin\b[^\n]*\n", patched)
+                if init_m_clk:
+                    ins_pos = init_m_clk.end()
+                    patched = patched[:ins_pos] + f"        {clk_sig} = 1'b0;\n" + patched[ins_pos:]
+                    changes.append(f"Initialized clock signal '{clk_sig} = 1'b0;' inside initial block so 'always #... {clk_sig} = ~{clk_sig}' does not stay X.")
+                else:
+                    patched = patched[:cm_clk.start()] + f"initial {clk_sig} = 1'b0;\n    " + patched[cm_clk.start():]
+                    changes.append(f"Added 'initial {clk_sig} = 1'b0;' so clock oscillator toggles cleanly instead of remaining X.")
+
+    # 8. Balance begin/end blocks: missing 'begin' before indented multi-statement blocks, before 'else', OR missing/stray 'end'
+    err_lines_all = [int(em.group(1)) for em in re.finditer(r":(\d+):\s*syntax error", compile_stderr, re.IGNORECASE)]
+    if err_lines_all:
+        eb_lines = patched.splitlines(keepends=True)
+        eb_changed = False
+        for eln in sorted(set(err_lines_all), reverse=True):
+            ei = eln - 1
+            if not (1 <= ei < len(eb_lines)):
+                continue
+            eline_code = re.sub(r"//.*$", "", eb_lines[ei]).strip()
+            if not re.match(r"^else\b", eline_code):
+                continue
+            stmts_between = []
+            if_idx = -1
+            b_bal = 0
+            for scan_j in range(ei - 1, max(-1, ei - 25), -1):
+                sc_c = re.sub(r"//.*$", "", eb_lines[scan_j]).strip()
+                if not sc_c:
+                    continue
+                b_bal += len(re.findall(r"\bend\b", sc_c)) - len(re.findall(r"\bbegin\b", sc_c))
+                if b_bal < 0 or re.match(r"^(?:else\b|always(?:_ff|_comb|_latch)?\b|initial\b|case[xz]?\b|endcase\b|module\b)", sc_c):
+                    break
+                if b_bal == 0 and re.match(r"^(?:else\s+)?if\s*\([^)]+\)\s*$", sc_c):
+                    if_idx = scan_j
+                    break
+                if b_bal == 0 and sc_c.endswith(";"):
+                    stmts_between.append(scan_j)
+            if if_idx != -1 and len(stmts_between) >= 2:
+                m_ic = re.match(r"^(.*?)(\s*//[^\r\n]*)?(\r?\n)?$", eb_lines[if_idx])
+                if m_ic:
+                    eb_lines[if_idx] = m_ic.group(1).rstrip() + " begin" + (m_ic.group(2) or "") + (m_ic.group(3) or "\n")
+                if not re.match(r"^\s*end\s+else\b", eline_code):
+                    eb_lines[ei] = re.sub(r"^(\s*)else\b", r"\1end else", eb_lines[ei], count=1)
+                eb_changed = True
+                changes.append(f"Wrapped multi-statement 'if' branch before 'else' (line {eln}) in 'begin ... end'.")
+        if eb_changed:
+            patched = "".join(eb_lines)
+
     no_str_cmt = re.sub(r'("(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/)', " ", patched)
     begin_cnt = len(re.findall(r"\bbegin\b", no_str_cmt))
     end_cnt = len(re.findall(r"\bend\b", no_str_cmt))
@@ -2278,10 +2678,9 @@ def generate_scoped_ai_assist(
     # Live Icarus compile feedback on CURRENT editor contents when compiler is available (falls back to caller stderr if unavailable/clean)
     effective_compile_stderr = compile_stderr
     if safe_target.lower().endswith((".v", ".sv")) and target_file_content.strip():
-        if provider in ("", "none", "builtin", "auto") or not api_key_override:
-            live_err = _run_live_compile_check(all_files)
-            if live_err:
-                effective_compile_stderr = live_err
+        live_err = _run_live_compile_check(all_files)
+        if live_err:
+            effective_compile_stderr = live_err
 
     diagnostics = analyze_compile_and_rtl(all_files, effective_compile_stderr, sim_stderr)
 
@@ -2331,16 +2730,29 @@ def generate_scoped_ai_assist(
         except Exception as exc:
             fallback_note = f"External AI provider '{provider}' unavailable ({_scrub_secrets(exc)}); used built-in offline RTL engine."
 
-    if patched_content is None and mode == "debug" and provider_used != "builtin-rtl-engine":
-        # Safety backfill: even if external LLM only explained or failed to emit a code patch, apply deterministic fixes
-        det_fb, fb_changes = _apply_deterministic_rtl_fixes(
-            safe_target, target_file_content, effective_compile_stderr, sim_stderr, user_question
-        )
-        if det_fb != target_file_content:
-            patched_content = det_fb
-            summary = summary or " ".join(fb_changes)
-            if fallback_note or explanation:
-                explanation = (explanation + "\n\nApplied deterministic compiler/RTL fixes:\n" + "\n".join(f"• {c}" for c in fb_changes)).strip()
+    if mode == "debug" and provider_used != "builtin-rtl-engine":
+        if patched_content is None:
+            # Safety backfill: even if external LLM only explained or failed to emit a code patch, apply deterministic fixes
+            det_fb, fb_changes = _apply_deterministic_rtl_fixes(
+                safe_target, target_file_content, effective_compile_stderr, sim_stderr, user_question, context_files=context_files
+            )
+            if det_fb != target_file_content:
+                patched_content = det_fb
+                summary = summary or " ".join(fb_changes)
+                if fallback_note or explanation:
+                    explanation = (explanation + "\n\nApplied deterministic compiler/RTL fixes:\n" + "\n".join(f"• {c}" for c in fb_changes)).strip()
+        elif safe_target.lower().endswith((".v", ".sv")):
+            llm_check_files = [{"path": safe_target, "content": patched_content}] + [
+                f for f in context_files if f.get("path") != safe_target
+            ]
+            llm_err = _run_live_compile_check(llm_check_files)
+            if llm_err.strip():
+                repaired_llm, llm_rep_changes = _apply_deterministic_rtl_fixes(
+                    safe_target, patched_content, llm_err, sim_stderr, user_question, context_files=context_files
+                )
+                if repaired_llm != patched_content and llm_rep_changes:
+                    patched_content = repaired_llm
+                    explanation = (explanation + "\n\nVerified & refined patch:\n" + "\n".join(f"• {c}" for c in llm_rep_changes)).strip()
 
     if patched_content is None and provider_used == "builtin-rtl-engine":
         q_lower = (user_question or "").lower()
@@ -2377,7 +2789,9 @@ def generate_scoped_ai_assist(
             summary = "Socratic challenge hints"
         elif effective_mode == "optimize":
             metrics = compute_rtl_metrics(target_file_content)
-            det_patched, changes = _apply_deterministic_rtl_fixes(safe_target, target_file_content, effective_compile_stderr, sim_stderr, user_question)
+            det_patched, changes = _apply_deterministic_rtl_fixes(
+                safe_target, target_file_content, effective_compile_stderr, sim_stderr, user_question, context_files=context_files
+            )
             if det_patched != target_file_content:
                 patched_content = det_patched
             tips = [
@@ -2400,10 +2814,11 @@ def generate_scoped_ai_assist(
                 effective_compile_stderr,
                 sim_stderr,
                 user_question,
+                context_files=context_files,
             )
             # Multi-pass compiler verification so cascading syntax/wire/reg/declaration errors fix together
-            if det_patched != target_file_content and safe_target.lower().endswith((".v", ".sv")):
-                for _ in range(2):
+            if safe_target.lower().endswith((".v", ".sv")):
+                for _ in range(3):
                     recheck_files = [{"path": safe_target, "content": det_patched}] + [
                         f for f in context_files if f.get("path") != safe_target
                     ]
@@ -2411,7 +2826,7 @@ def generate_scoped_ai_assist(
                     if not next_err.strip():
                         break
                     pass2, pass2_changes = _apply_deterministic_rtl_fixes(
-                        safe_target, det_patched, next_err, sim_stderr, user_question
+                        safe_target, det_patched, next_err, sim_stderr, user_question, context_files=context_files
                     )
                     if pass2 == det_patched:
                         break

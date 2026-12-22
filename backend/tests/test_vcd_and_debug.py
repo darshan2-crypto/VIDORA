@@ -798,3 +798,119 @@ def test_ai_sign_operator_syntax_and_multipass_fixes(client):
         },
     )
     assert sim_combo.status_code == 200 and sim_combo.json()["result"]["success"] is True
+
+
+def test_ask_ai_repairs_testbench_comma_decls_signs_loops_and_typos(client):
+    from app.sandbox.runner import detect_simulator_capabilities
+
+    if not detect_simulator_capabilities()["available"]:
+        pytest.skip("Icarus Verilog simulator is not installed on host/WSL")
+
+    dut_fa = (
+        "`timescale 1ns/1ps\n"
+        "module full_adder(input wire a, b, cin, output wire sum, cout);\n"
+        "  assign {cout, sum} = a + b + cin;\n"
+        "endmodule\n"
+    )
+    # 1. Testbench with: wrong module name typo, port name typo, comma reg declaration shared with outputs,
+    # uninitialized always #5 clk oscillator, smart quotes, missing $dumpfile/$finish
+    bad_tb = (
+        "module tb_full_adder;\n"
+        "  reg clk;\n"
+        "  reg a, b, cin, sum, cout;\n"
+        "  full_ader dut (.a(a), .b(b), .cin(cin), .summ(sum), .cout(cout));\n"
+        "  always #5 clk = ~clk;\n"
+        "  initial begin\n"
+        "    a = 1'b1; b = 1'b1; cin = 1'b0;\n"
+        "    #10;\n"
+        "    $display(\u201csum=%b cout=%b\u201d, sum, cout);\n"
+        "  end\n"
+        "endmodule\n"
+    )
+    r_tb = client.post(
+        "/api/debug/assist",
+        json={
+            "target_file_path": "tb_full_adder.v",
+            "target_file_content": bad_tb,
+            "context_files": [{"path": "full_adder.v", "content": dut_fa}],
+            "user_question": "correct testbench errors",
+            "assist_mode": "debug",
+        },
+    )
+    assert r_tb.status_code == 200 and r_tb.json()["hasPatch"] is True
+    fixed_tb = r_tb.json()["patchedContent"]
+    assert "full_adder dut" in fixed_tb
+    assert ".sum(sum)" in fixed_tb
+    assert "wire sum;" in fixed_tb
+    assert "wire cout;" in fixed_tb
+    assert "clk = 1'b0;" in fixed_tb
+    assert '$dumpfile("dump.vcd");' in fixed_tb
+    assert "$finish;" in fixed_tb
+    sim_tb = client.post(
+        "/api/simulations/run",
+        json={
+            "top_module": "tb_full_adder",
+            "standard": "2005",
+            "files": [
+                {"path": "full_adder.v", "content": dut_fa},
+                {"path": "tb_full_adder.v", "content": fixed_tb},
+            ],
+        },
+    )
+    assert sim_tb.status_code == 200 and sim_tb.json()["result"]["success"] is True
+
+    # 2. Signed comparison, unicode minus, spaced sign operator (= <), unsigned countdown loop, missing begin/else, SV for(int)
+    bad_rtl = (
+        "moduel signed_alu(input wire clk, rst_n, input wire [7:0] val, output wire [7:0] res, output wire neg_flag);\n"
+        "  reg [3:0] k;\n"
+        "  rge [7:0] res_q;\n"
+        "  rge neg_q;\n"
+        "  assign res = res_q;\n"
+        "  assign neg_flag = neg_q;\n"
+        "  always @(posedge clk negedge rst_n) begni\n"
+        "    if (!rst_n)\n"
+        "      res_q = 8'd0;\n"
+        "      neg_q = 1'b0;\n"
+        "    else begin\n"
+        "      res_q = < val;\n"
+        "      if (val < \u22125)\n"
+        "        neg_q <= 1'b1;\n"
+        "      else\n"
+        "        neg_q <= 1'b0;\n"
+        "    end\n"
+        "  end\n"
+        "  initial begin\n"
+        "    for (k = 3; k >= 0; k = k - 1) res_q = res_q;\n"
+        "    for (int i = 0; i < 4; i = i + 1) neg_q = neg_q;\n"
+        "  end\n"
+        "endmoduel\n"
+    )
+    r_rtl = client.post(
+        "/api/debug/assist",
+        json={
+            "target_file_path": "signed_alu.v",
+            "target_file_content": bad_rtl,
+            "user_question": "fix sign error and syntax",
+            "assist_mode": "debug",
+        },
+    )
+    assert r_rtl.status_code == 200 and r_rtl.json()["hasPatch"] is True
+    fixed_rtl = r_rtl.json()["patchedContent"]
+    assert "module signed_alu" in fixed_rtl
+    assert "endmodule" in fixed_rtl
+    assert "signed [7:0] val" in fixed_rtl
+    assert "integer k;" in fixed_rtl
+    assert "integer i;" in fixed_rtl
+    assert "posedge clk or negedge rst_n" in fixed_rtl
+    assert "res_q <= val;" in fixed_rtl
+    assert "< -5" in fixed_rtl
+    cmp_rtl = client.post(
+        "/api/simulations/compile",
+        json={
+            "top_module": "signed_alu",
+            "standard": "2005",
+            "files": [{"path": "signed_alu.v", "content": fixed_rtl}],
+        },
+    )
+    assert cmp_rtl.status_code == 200 and cmp_rtl.json()["result"]["success"] is True, cmp_rtl.json()
+

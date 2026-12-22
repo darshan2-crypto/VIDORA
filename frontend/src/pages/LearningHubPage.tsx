@@ -761,17 +761,19 @@ export const LearningHubPage: React.FC = () => {
                 </div>
               </div>
 
-              {/* Quick Link to Dedicated Study Notes */}
-              <div className="p-3 rounded border border-[#263042] bg-[#0d1117] flex items-center justify-between gap-2 text-xs">
-                <span className="text-slate-300">
-                  Capture structured notes, code snippets, or train AI from your study notes.
+              {/* Quick Link to Detailed Study Notes */}
+              <div className="p-3 rounded border border-cyan-500/30 bg-cyan-500/5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="text-slate-200">
+                  {activeLesson.content.detailed_notes
+                    ? `Full detailed notes available: ${activeLesson.content.detailed_notes.title} (cheat tables, checklist, template & PDF export).`
+                    : 'Capture structured notes, code snippets, or train AI from your study notes.'}
                 </span>
                 <button
                   type="button"
                   onClick={() => setLessonTab('notes')}
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-amber-500/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20 font-semibold shrink-0"
                 >
-                  <StickyNote className="w-3.5 h-3.5" /> Open Study Notes
+                  <StickyNote className="w-3.5 h-3.5" /> Open Detailed Study Notes
                 </button>
               </div>
                 </>
@@ -781,6 +783,7 @@ export const LearningHubPage: React.FC = () => {
                 <StudyNotesPanel
                   lessonTitle={activeLesson.title}
                   rawNotes={notes}
+                  builtInGuide={activeLesson.content.detailed_notes}
                   saving={notesSaving}
                   savedBanner={notesBanner}
                   onPersistNotes={handlePersistNotes}

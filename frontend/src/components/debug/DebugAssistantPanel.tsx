@@ -12,6 +12,7 @@ import {
   Send,
   Settings2,
   Sparkles,
+  Wrench,
   Zap,
 } from 'lucide-react';
 import { AiProviderConfigDrawer } from '@/components/debug/AiProviderConfigDrawer';
@@ -128,7 +129,10 @@ export const DebugAssistantPanel: React.FC<DebugAssistantPanelProps> = ({
         const ok = onApplyScopedEdit(res.targetFile, res.patchedContent);
         if (ok) {
           setLastBackup({ path: res.targetFile, content: prevContent });
-          setAppliedBanner(`Auto-corrected signs/syntax in '${res.targetFile}' directly in editor. Re-run simulation to verify or Revert.`);
+          setAppliedBanner(
+            `Auto-corrected errors in '${res.targetFile}' directly in editor${res.summary ? ` (${res.summary})` : ''}. Re-run simulation to verify or Revert.`,
+          );
+          if (!customPrompt) setQuestion('');
         }
       }
       if (promptText.trim()) {
@@ -147,7 +151,8 @@ export const DebugAssistantPanel: React.FC<DebugAssistantPanelProps> = ({
 
   const baseFileName = (p: string) => p.replace(/\\/g, '/').split('/').pop() || p;
 
-  const otherFileDiag = diagnostics.find(
+  const combinedDiagnostics = assistResult?.diagnostics?.length ? assistResult.diagnostics : diagnostics;
+  const otherFileDiag = combinedDiagnostics.find(
     (d) =>
       d.severity === 'error' &&
       d.file &&
@@ -233,8 +238,14 @@ export const DebugAssistantPanel: React.FC<DebugAssistantPanelProps> = ({
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              const autoIntent = /\b(fix|correct|repair|auto|patch|solve)\b/i.test(question);
-              runAssist(undefined, 'debug', autoIntent);
+              const trimmed = question.trim();
+              const isPassiveQuestionOnly =
+                trimmed.length > 0 &&
+                /^\s*(?:what|why|how|explain|describe|compare|difference|tell me|can you explain)\b/i.test(trimmed) &&
+                !/(?:fix|correct|repair|auto|patch|solve|debug|error|sign|testbench|bug|syntax|timescale|vcd|dump|finish)/i.test(
+                  trimmed,
+                );
+              runAssist(undefined, 'debug', !isPassiveQuestionOnly);
             }}
             className="flex gap-1.5"
           >
@@ -324,7 +335,7 @@ export const DebugAssistantPanel: React.FC<DebugAssistantPanelProps> = ({
             <button
               type="button"
               disabled={assisting}
-              onClick={() => runAssist('Add missing timescale and VCD dumpvars or $finish if testbench', 'debug')}
+              onClick={() => runAssist('Add missing timescale and VCD dumpvars or $finish if testbench', 'debug', true)}
               className="px-2 py-0.5 rounded border border-[#263042] bg-[#111827] text-slate-300 hover:text-cyan-300"
             >
               + Add Timescale / VCD / $finish
@@ -393,6 +404,24 @@ export const DebugAssistantPanel: React.FC<DebugAssistantPanelProps> = ({
           <pre className="whitespace-pre-wrap font-sans text-xs text-slate-200 leading-relaxed">
             {assistResult.explanation}
           </pre>
+
+          {!assistResult.hasPatch && otherFileMatch && onSelectFilePath && (
+            <div className="pt-1 flex flex-wrap items-center justify-between gap-2 border-t border-cyan-500/20">
+              <span className="text-[11px] text-amber-200">
+                Compiler error detected inside <code>{otherFileMatch.path}</code> (AI edit scope stays locked to one file at a time).
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setQueuedAutoFixPath(otherFileMatch.path);
+                  onSelectFilePath(otherFileMatch.path);
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-amber-500 text-slate-950 font-semibold hover:bg-amber-400"
+              >
+                <Wrench className="w-3 h-3" /> Switch &amp; Auto-Fix {otherFileMatch.path}
+              </button>
+            </div>
+          )}
 
           {assistResult.generatedCodeBlock && (
             <div className="space-y-1.5 pt-1">

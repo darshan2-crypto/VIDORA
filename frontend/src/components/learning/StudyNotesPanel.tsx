@@ -1,7 +1,10 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
+  BookOpen,
   Brain,
   Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Download,
   Edit3,
@@ -16,6 +19,7 @@ import {
 } from 'lucide-react';
 import { PdfAttachmentList, triggerBlobDownload, usePdfPreview } from '@/components/learning/NotePdfControls';
 import { api } from '@/services/api';
+import type { LessonDetailedNotes } from '@/types';
 import {
   createNoteEntry,
   parseNotesPayload,
@@ -27,6 +31,7 @@ import {
 interface StudyNotesPanelProps {
   lessonTitle: string;
   rawNotes: string;
+  builtInGuide?: LessonDetailedNotes;
   saving?: boolean;
   savedBanner?: string | null;
   onPersistNotes: (serialized: string) => Promise<void>;
@@ -38,6 +43,7 @@ const NOTE_TAGS = ['Concept', 'RTL Pattern', 'Bug Fix', 'Formula', 'Interview', 
 export const StudyNotesPanel: React.FC<StudyNotesPanelProps> = ({
   lessonTitle,
   rawNotes,
+  builtInGuide,
   saving = false,
   savedBanner = null,
   onPersistNotes,
@@ -46,6 +52,10 @@ export const StudyNotesPanel: React.FC<StudyNotesPanelProps> = ({
   const parsed = useMemo(() => parseNotesPayload(rawNotes), [rawNotes]);
   const [scratchpad, setScratchpad] = useState(parsed.scratchpad);
   const [dirtyScratch, setDirtyScratch] = useState(false);
+
+  const [showGuide, setShowGuide] = useState(true);
+  const [guideSaved, setGuideSaved] = useState(false);
+  const [guideCopied, setGuideCopied] = useState(false);
 
   const [showComposer, setShowComposer] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -77,7 +87,50 @@ export const StudyNotesPanel: React.FC<StudyNotesPanelProps> = ({
     setNoteAttachments([]);
     setPdfErr(null);
     setLocalMsg(null);
+    setGuideSaved(false);
+    setGuideCopied(false);
   }, [lessonTitle]);
+
+  const guideAsNoteEntry = useMemo(() => {
+    if (!builtInGuide) return null;
+    const bulletBlock = builtInGuide.summary_bullets.map((b) => `- ${b}`).join('\n');
+    const tableBlock =
+      builtInGuide.table_headers.length > 0 && builtInGuide.table_rows.length > 0
+        ? [
+            builtInGuide.table_headers.join(' | '),
+            ...builtInGuide.table_rows.map((r) => r.join(' | ')),
+          ].join('\n')
+        : '';
+    const checkBlock = builtInGuide.design_checklist.map((c) => `[ ] ${c}`).join('\n');
+    const fullBody = [
+      bulletBlock,
+      tableBlock ? `\nReference Comparison:\n${tableBlock}` : '',
+      checkBlock ? `\nVerification & Signoff Checklist:\n${checkBlock}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+    return createNoteEntry({
+      title: builtInGuide.title || `${lessonTitle} Detailed Guide`,
+      tag: 'Concept',
+      body: fullBody,
+      code: builtInGuide.annotated_template || '',
+    });
+  }, [builtInGuide, lessonTitle]);
+
+  const handleSaveGuideToNotes = async () => {
+    if (!guideAsNoteEntry) return;
+    const alreadySaved = parsed.items.some((it) => it.title === guideAsNoteEntry.title);
+    if (alreadySaved) {
+      setGuideSaved(true);
+      setLocalMsg('Detailed study guide is already saved in your notes.');
+      return;
+    }
+    const nextItems = [guideAsNoteEntry, ...parsed.items];
+    await onPersistNotes(serializeNotesPayload({ scratchpad, items: nextItems }));
+    setDirtyScratch(false);
+    setGuideSaved(true);
+    setLocalMsg('Saved detailed module study guide to your Study Notes.');
+  };
 
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -156,9 +209,13 @@ export const StudyNotesPanel: React.FC<StudyNotesPanelProps> = ({
     setPdfBusy(true);
     setPdfErr(null);
     try {
+      const exportItems = [...parsed.items];
+      if (guideAsNoteEntry && !exportItems.some((it) => it.title === guideAsNoteEntry.title)) {
+        exportItems.unshift(guideAsNoteEntry);
+      }
       const blob = await api.exportNotesPdfBlob({
         title: lessonTitle,
-        notes: parsed.items,
+        notes: exportItems,
         scratchpad,
       });
       const safeName = `${lessonTitle.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_notes.pdf`;
@@ -392,6 +449,124 @@ export const StudyNotesPanel: React.FC<StudyNotesPanelProps> = ({
         </form>
       )}
 
+      {builtInGuide && (
+        <div className="rounded-lg border border-cyan-500/35 bg-[#0d1117] overflow-hidden">
+          <div className="px-3.5 py-2.5 bg-cyan-500/10 border-b border-cyan-500/20 flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setShowGuide((v) => !v)}
+              className="flex items-center gap-2 text-left text-xs font-bold text-cyan-200 hover:text-cyan-100"
+            >
+              {showGuide ? <ChevronDown className="w-4 h-4 shrink-0" /> : <ChevronRight className="w-4 h-4 shrink-0" />}
+              <BookOpen className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
+              <span>Detailed Reference Study Notes: {builtInGuide.title}</span>
+            </button>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={handleSaveGuideToNotes}
+                disabled={saving}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-500/15 border border-emerald-500/40 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+              >
+                <Check className="w-3 h-3" /> {guideSaved ? 'Saved to Notes' : 'Save Guide to My Notes'}
+              </button>
+            </div>
+          </div>
+
+          {showGuide && (
+            <div className="p-3.5 space-y-3.5 text-xs">
+              {builtInGuide.summary_bullets.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-mono uppercase tracking-wider text-cyan-300">
+                    Core Theory &amp; Engineering Rules
+                  </div>
+                  <ul className="space-y-1 text-slate-200 leading-relaxed">
+                    {builtInGuide.summary_bullets.map((bullet, bi) => (
+                      <li key={bi} className="flex items-start gap-2">
+                        <span className="text-cyan-400 font-bold mt-0.5">•</span>
+                        <span>{bullet}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {builtInGuide.table_headers.length > 0 && builtInGuide.table_rows.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-mono uppercase tracking-wider text-emerald-300">
+                    Quick Reference Matrix
+                  </div>
+                  <div className="overflow-x-auto rounded border border-[#263042]">
+                    <table className="w-full text-left border-collapse text-[11px]">
+                      <thead>
+                        <tr className="bg-[#111827] border-b border-[#263042] text-slate-200">
+                          {builtInGuide.table_headers.map((hdr, hi) => (
+                            <th key={hi} className="px-2.5 py-1.5 font-semibold whitespace-nowrap">
+                              {hdr}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#1f2937] text-slate-300">
+                        {builtInGuide.table_rows.map((row, ri) => (
+                          <tr key={ri} className="hover:bg-[#111827]/70">
+                            {row.map((cell, ci) => (
+                              <td key={ci} className="px-2.5 py-1.5 align-top font-mono text-[11px]">
+                                {cell}
+                              </td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {builtInGuide.design_checklist.length > 0 && (
+                <div className="p-2.5 rounded border border-amber-500/30 bg-amber-500/5 space-y-1">
+                  <div className="text-[11px] font-mono uppercase tracking-wider text-amber-300">
+                    Design &amp; Signoff Checklist
+                  </div>
+                  <ul className="space-y-1 text-slate-200">
+                    {builtInGuide.design_checklist.map((chk, ci) => (
+                      <li key={ci} className="flex items-start gap-2">
+                        <Check className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                        <span>{chk}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {builtInGuide.annotated_template && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-mono uppercase tracking-wider text-emerald-300">
+                      Annotated Reference Template
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(builtInGuide.annotated_template);
+                        setGuideCopied(true);
+                        setTimeout(() => setGuideCopied(false), 1800);
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[#263042] text-[11px] text-slate-300 hover:text-cyan-300"
+                    >
+                      <Copy className="w-3 h-3" /> {guideCopied ? 'Copied' : 'Copy Template'}
+                    </button>
+                  </div>
+                  <pre className="p-2.5 rounded bg-[#111827] border border-[#263042] font-mono text-[11px] text-emerald-200 overflow-x-auto leading-relaxed">
+                    {builtInGuide.annotated_template}
+                  </pre>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
       {parsed.items.length > 0 && (
         <div className="relative">
           <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-2.5" />
@@ -408,7 +583,7 @@ export const StudyNotesPanel: React.FC<StudyNotesPanelProps> = ({
       {filteredItems.length === 0 ? (
         <div className="p-4 rounded border border-dashed border-[#263042] bg-[#0d1117] text-center text-xs text-slate-400">
           {parsed.items.length === 0
-            ? 'No structured study notes yet. Click "+ Add Note" above or click "+ Save to Notes" on any AI Tutor answer.'
+            ? 'No personal saved notes yet. Review the Detailed Reference Study Notes above, click "Save Guide to My Notes", "+ Add Note", or attach a PDF.'
             : 'No notes match your search filter.'}
         </div>
       ) : (

@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.models.entities import Challenge, Lesson
 from app.services.curriculum_extras import LESSON_ENRICHMENTS
+from app.services.lesson_notes_data import DETAILED_STUDY_NOTES
 
 LESSONS_DATA = [
     {
@@ -764,6 +765,9 @@ def seed_learning_and_challenges(db: Session) -> None:
     for item in LESSONS_DATA:
         existing = db.query(Lesson).filter(Lesson.slug == item["slug"]).first()
         merged_content = {**item["content"], **LESSON_ENRICHMENTS.get(item["slug"], {})}
+        detailed = DETAILED_STUDY_NOTES.get(item["slug"])
+        if detailed:
+            merged_content["detailed_notes"] = detailed
         content_json = json.dumps(merged_content)
         if existing:
             existing.title = item["title"]

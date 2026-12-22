@@ -193,6 +193,15 @@ export interface LessonPitfall {
   fix: string;
 }
 
+export interface LessonDetailedNotes {
+  title: string;
+  summary_bullets: string[];
+  table_headers: string[];
+  table_rows: string[][];
+  design_checklist: string[];
+  annotated_template: string;
+}
+
 export interface LessonDetail extends LessonSummary {
   progress: {
     status: 'not_started' | 'in_progress' | 'completed';
@@ -209,6 +218,7 @@ export interface LessonDetail extends LessonSummary {
     learning_objectives?: string[];
     deep_dive_sections?: LessonDeepDiveSection[];
     common_pitfalls?: LessonPitfall[];
+    detailed_notes?: LessonDetailedNotes;
     interview_notes?: string[];
     related_challenge_slug?: string;
     suggested_questions?: string[];
