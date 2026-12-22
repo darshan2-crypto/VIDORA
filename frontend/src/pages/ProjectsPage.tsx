@@ -407,12 +407,14 @@ export const ProjectsPage: React.FC = () => {
                     onChange={(e) => setNewTemplate(e.target.value)}
                     className="w-full px-2.5 py-1.5 rounded bg-[#0d1117] border border-[#263042] text-xs text-slate-100"
                   >
-                    <option value="blank">Blank RTL Project (Empty Editor)</option>
-                    {templates.map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.name}
-                      </option>
-                    ))}
+                    <option value="blank">Blank Project</option>
+                    {templates
+                      .filter((t) => t.id !== 'blank')
+                      .map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.name}
+                        </option>
+                      ))}
                   </select>
                 </div>
               )}

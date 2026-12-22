@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFil
 from sqlalchemy.orm import Session, joinedload
 
 from app.database.session import get_db
-from app.models.entities import Project, ProjectFile, User
+from app.models.entities import Project, ProjectFile, Simulation, User
 from app.schemas.api_schemas import (
     ProjectCreate,
     ProjectFilePayload,
@@ -18,6 +18,7 @@ from app.schemas.api_schemas import (
     ProjectUpdate,
 )
 from app.services.auth_service import get_current_user
+from app.services.storage_service import read_artifact
 from app.services.templates_data import TEMPLATES
 
 router = APIRouter(tags=["Projects & Files"])
@@ -75,24 +76,34 @@ def _get_owned_project(db: Session, project_id: str, user_id: str) -> Project:
 
 @router.get("/api/templates")
 def list_templates():
+    blank_entry = {
+        "id": "blank",
+        "name": "Blank Project",
+        "description": "Empty project with zero starter code so you can start working from scratch.",
+        "topModule": "",
+        "files": [],
+    }
     return {
         "templates": [
-            {
-                "id": k,
-                "name": v["name"],
-                "description": v["description"],
-                "topModule": v["top_module"],
-                "files": [
-                    {
-                        "path": f["path"],
-                        "language": f["language"],
-                        "isEntrypoint": f["is_entrypoint"],
-                        "content": f["content"],
-                    }
-                    for f in v["files"]
-                ],
-            }
-            for k, v in TEMPLATES.items()
+            blank_entry,
+            *[
+                {
+                    "id": k,
+                    "name": v["name"],
+                    "description": v["description"],
+                    "topModule": v["top_module"],
+                    "files": [
+                        {
+                            "path": f["path"],
+                            "language": f["language"],
+                            "isEntrypoint": f["is_entrypoint"],
+                            "content": f["content"],
+                        }
+                        for f in v["files"]
+                    ],
+                }
+                for k, v in TEMPLATES.items()
+            ],
         ]
     }
 
@@ -287,29 +298,109 @@ def duplicate_project(project_id: str, db: Session = Depends(get_db), current_us
 def export_project_zip(project_id: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     proj = _get_owned_project(db, project_id, current_user.id)
     buf = io.BytesIO()
+    try:
+        parsed_metadata = json.loads(proj.metadata_json) if proj.metadata_json else {}
+    except Exception:
+        parsed_metadata = {}
+
+    sorted_files = sorted(proj.files, key=lambda x: x.path)
     manifest = {
-        "format": "verilogtutor-project-v1",
+        "format": "vidora-project-v1",
+        "app": "VIDORA",
+        "id": proj.id,
         "name": proj.name,
         "description": proj.description,
         "projectType": proj.project_type,
         "topModule": proj.top_module,
         "languageStandard": proj.language_standard,
+        "metadata": parsed_metadata,
+        "createdAt": proj.created_at.isoformat(),
+        "updatedAt": proj.updated_at.isoformat(),
         "files": [
             {"path": f.path, "language": f.language, "isEntrypoint": f.is_entrypoint}
-            for f in proj.files
+            for f in sorted_files
         ],
     }
+
+    settings_config = {
+        "app": "VIDORA",
+        "projectName": proj.name,
+        "projectType": proj.project_type,
+        "topModule": proj.top_module,
+        "languageStandard": proj.language_standard,
+        "metadata": parsed_metadata,
+    }
+
+    latest_sim = (
+        db.query(Simulation)
+        .options(joinedload(Simulation.result))
+        .filter(Simulation.project_id == proj.id)
+        .order_by(Simulation.created_at.desc())
+        .first()
+    )
+
+    reserved_paths = {
+        "vidora.project.json",
+        "verilogtutor.project.json",
+        "config/project.settings.json",
+    }
+
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("verilogtutor.project.json", json.dumps(manifest, indent=2))
-        for f in proj.files:
-            if f.path == "verilogtutor.project.json":
+        added_dirs: set[str] = set()
+
+        def ensure_parent_dirs(rel_path: str) -> None:
+            parts = rel_path.split("/")[:-1]
+            acc = ""
+            for part in parts:
+                acc = f"{acc}/{part}" if acc else part
+                dir_entry = f"{acc}/"
+                if dir_entry not in added_dirs:
+                    added_dirs.add(dir_entry)
+                    zf.writestr(dir_entry, "")
+
+        zf.writestr("vidora.project.json", json.dumps(manifest, indent=2))
+        ensure_parent_dirs("config/project.settings.json")
+        zf.writestr("config/project.settings.json", json.dumps(settings_config, indent=2))
+
+        for f in sorted_files:
+            if f.path in reserved_paths or f.path.startswith("resources/"):
                 continue
+            ensure_parent_dirs(f.path)
             zf.writestr(f.path, f.content)
+
+        if latest_sim and latest_sim.result:
+            r = latest_sim.result
+            sim_report = {
+                "simulationId": latest_sim.id,
+                "status": latest_sim.status,
+                "engine": latest_sim.engine,
+                "topModule": latest_sim.top_module,
+                "standard": latest_sim.standard,
+                "success": r.success,
+                "exitCode": r.exit_code,
+                "durationMs": r.duration_ms,
+                "compileStdout": r.compile_stdout,
+                "compileStderr": r.compile_stderr,
+                "simStdout": r.sim_stdout,
+                "simStderr": r.sim_stderr,
+                "waveformSummary": json.loads(r.waveform_summary_json) if r.waveform_summary_json else {},
+                "createdAt": latest_sim.created_at.isoformat(),
+            }
+            ensure_parent_dirs("resources/latest_simulation.json")
+            zf.writestr("resources/latest_simulation.json", json.dumps(sim_report, indent=2))
+            if r.vcd_storage_key:
+                vcd_bytes = read_artifact(r.vcd_storage_key)
+                if vcd_bytes:
+                    zf.writestr("resources/dump.vcd", vcd_bytes)
+
     safe_name = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in proj.name) or "project"
     return Response(
         content=buf.getvalue(),
         media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{safe_name}.zip"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_name}.zip"',
+            "Access-Control-Expose-Headers": "Content-Disposition",
+        },
     )
 
 
@@ -329,6 +420,7 @@ async def import_project_archive(
     project_type = "rtl"
     top_module = "tb_top"
     language_standard = "2005"
+    has_manifest = False
 
     if (file.filename or "").lower().endswith(".json"):
         try:
@@ -384,14 +476,17 @@ async def import_project_archive(
 
                 names = [info.filename for info in infos]
                 meta_map = {}
-                if "verilogtutor.project.json" in names:
-                    manifest = json.loads(zf.read("verilogtutor.project.json").decode("utf-8"))
+                has_manifest = False
+                manifest_name = next((m for m in ("vidora.project.json", "verilogtutor.project.json") if m in names), None)
+                if manifest_name:
+                    has_manifest = True
+                    manifest = json.loads(zf.read(manifest_name).decode("utf-8"))
                     if not isinstance(manifest, dict):
                         raise HTTPException(status_code=400, detail="Invalid project manifest format.")
                     name = str(manifest.get("name") or name).strip()[:140] or "Imported Project"
                     description = str(manifest.get("description") or description)[:4000]
                     project_type = str(manifest.get("projectType") or "rtl")
-                    top_module = str(manifest.get("topModule") or "tb_top")[:120]
+                    top_module = str(manifest.get("topModule") or "")[:120]
                     language_standard = str(manifest.get("languageStandard") or "2005")
                     for mf in manifest.get("files", []):
                         if isinstance(mf, dict) and isinstance(mf.get("path"), str):
@@ -400,7 +495,11 @@ async def import_project_archive(
                 seen_imp_paths = set()
                 for info in infos:
                     member = info.filename
-                    if member.endswith("/") or member == "verilogtutor.project.json":
+                    if (
+                        member.endswith("/")
+                        or member in ("vidora.project.json", "verilogtutor.project.json", "config/project.settings.json")
+                        or member.startswith("resources/")
+                    ):
                         continue
                     safe_p = _safe_rel_path(member)
                     if safe_p in seen_imp_paths:
@@ -429,7 +528,7 @@ async def import_project_archive(
     if language_standard not in ("2001", "2005", "2012"):
         language_standard = "2005"
 
-    if not files_to_create:
+    if not files_to_create and not has_manifest:
         raise HTTPException(status_code=400, detail="Imported archive contains no valid files.")
 
     proj = Project(

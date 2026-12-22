@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import Editor, { type OnMount } from '@monaco-editor/react';
 import type * as Monaco from 'monaco-editor';
+import JSZip from 'jszip';
 import {
   Activity,
   CheckCircle2,
@@ -409,6 +410,84 @@ export const PlaygroundPage: React.FC = () => {
     if (!activeCode.trim()) return;
     const formatted = formatVerilogSource(activeCode);
     updateBuffer(activeFile.id, formatted);
+  };
+
+  const handleExportProjectZip = async () => {
+    setActionError(null);
+    try {
+      if (activeProject) {
+        await saveAllDirty();
+        await api.exportProjectZip(
+          activeProject.id,
+          `${activeProject.name.replace(/\s+/g, '_')}.zip`,
+        );
+        return;
+      }
+      const zip = new JSZip();
+      const effectiveTop = topModuleDraft.trim() || parsedModules[0]?.name || '';
+      const manifestFiles = files.map((f) => ({
+        path: f.path,
+        language: f.language || (f.path.endsWith('.sv') ? 'systemverilog' : 'verilog'),
+        isEntrypoint: Boolean(f.isEntrypoint),
+      }));
+      const manifest = {
+        format: 'vidora-project-v1',
+        app: 'VIDORA',
+        name: 'Vidora Workspace',
+        projectType: 'rtl',
+        topModule: effectiveTop,
+        languageStandard: scratchStandard,
+        files: manifestFiles,
+      };
+      zip.file('vidora.project.json', JSON.stringify(manifest, null, 2));
+      zip.folder('config')?.file(
+        'project.settings.json',
+        JSON.stringify(
+          {
+            app: 'VIDORA',
+            projectType: 'rtl',
+            topModule: effectiveTop,
+            languageStandard: scratchStandard,
+          },
+          null,
+          2,
+        ),
+      );
+      for (const f of files) {
+        zip.file(f.path, getEffectiveFileContent(f, unsavedContent, clearedFileIds));
+      }
+      if (lastSimulation) {
+        const resFolder = zip.folder('resources');
+        resFolder?.file(
+          'latest_simulation.json',
+          JSON.stringify(
+            {
+              status: lastSimulation.status,
+              engine: lastSimulation.engine,
+              topModule: lastSimulation.topModule,
+              standard: lastSimulation.standard,
+              result: lastSimulation.result,
+            },
+            null,
+            2,
+          ),
+        );
+        if (waveform && waveform.signals.length > 0) {
+          resFolder?.file('waveform.json', JSON.stringify(waveform, null, 2));
+        }
+      }
+      const blob = await zip.generateAsync({ type: 'blob' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'vidora_workspace.zip';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Export failed.');
+    }
   };
 
   return (
@@ -822,11 +901,13 @@ export const PlaygroundPage: React.FC = () => {
                     className="w-full px-2 py-1 rounded bg-[#0d1117] border border-[#263042] text-[11px] text-slate-300"
                   >
                     <option value="">+ Insert Template Files (Optional)...</option>
-                    {templates.map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.name}
-                      </option>
-                    ))}
+                    {templates
+                      .filter((t) => t.id !== 'blank' && t.files.length > 0)
+                      .map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.name}
+                        </option>
+                      ))}
                   </select>
                   <div className="flex items-center justify-between">
                     <label htmlFor="pg-top-module" className="text-slate-400">Top Module</label>
@@ -846,21 +927,14 @@ export const PlaygroundPage: React.FC = () => {
                       className="w-28 px-1.5 py-0.5 rounded bg-[#0d1117] border border-[#263042] font-mono text-slate-200 text-right"
                     />
                   </div>
-                  {activeProject && (
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        try {
-                          await api.exportProjectZip(activeProject.id, `${activeProject.name.replace(/\s+/g, '_')}.zip`);
-                        } catch (err) {
-                          setActionError(err instanceof Error ? err.message : 'Export failed.');
-                        }
-                      }}
-                      className="w-full py-1 rounded border border-[#263042] text-slate-300 hover:text-cyan-300 flex items-center justify-center gap-1"
-                    >
-                      <Download className="w-3 h-3" /> Export Project ZIP
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={handleExportProjectZip}
+                    title="Export entire VIDORA project as a downloadable .zip archive"
+                    className="w-full py-1 rounded border border-[#263042] text-slate-300 hover:text-cyan-300 flex items-center justify-center gap-1"
+                  >
+                    <Download className="w-3 h-3" /> Export Project ZIP
+                  </button>
                 </div>
               </aside>
               <div
@@ -931,8 +1005,15 @@ export const PlaygroundPage: React.FC = () => {
                   }}
                 />
               ) : (
-                <div className="h-full flex items-center justify-center text-xs text-slate-500">
-                  Select or create a Verilog file from the explorer to start coding.
+                <div className="h-full flex flex-col items-center justify-center gap-2 text-xs text-slate-500">
+                  <span>Select or create a Verilog file from the explorer to start coding.</span>
+                  <button
+                    type="button"
+                    onClick={() => setNewFilePrompt(true)}
+                    className="px-3 py-1 rounded border border-cyan-500/40 text-cyan-300 hover:bg-cyan-500/15"
+                  >
+                    + New File
+                  </button>
                 </div>
               )}
             </div>
@@ -1239,12 +1320,14 @@ export const PlaygroundPage: React.FC = () => {
                   onChange={(e) => setNewProjTpl(e.target.value)}
                   className="w-full px-2.5 py-1.5 rounded bg-[#0d1117] border border-[#263042] text-xs"
                 >
-                  <option value="blank">Blank RTL Project (Empty Editor)</option>
-                  {templates.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.name}
-                    </option>
-                  ))}
+                  <option value="blank">Blank Project</option>
+                  {templates
+                    .filter((t) => t.id !== 'blank')
+                    .map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name}
+                      </option>
+                    ))}
                 </select>
               </div>
               <div className="flex justify-end gap-2">

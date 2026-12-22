@@ -756,3 +756,144 @@ endmodule
         assert body["result"]["success"] is True
         assert expected in body["result"]["simStdout"]
         assert body["result"]["hasWaveform"] is True
+
+
+def test_blank_template_listing_and_full_zip_export_extraction(client, tmp_path):
+    import json as _json
+
+    # 1. Verify /api/templates exposes "Blank Project" first and keeps all 8 starter templates intact
+    tpl_res = client.get("/api/templates")
+    assert tpl_res.status_code == 200
+    tpls = tpl_res.json()["templates"]
+    assert tpls[0]["id"] == "blank"
+    assert tpls[0]["name"] == "Blank Project"
+    tpl_ids = {t["id"] for t in tpls}
+    for req_id in (
+        "blank",
+        "basic_module",
+        "testbench",
+        "half_adder",
+        "full_adder",
+        "multiplexer",
+        "counter",
+        "shift_register",
+        "fsm",
+    ):
+        assert req_id in tpl_ids
+
+    # 2. Create project with nested folders, asset, doc, config metadata
+    cp = client.post(
+        "/api/projects",
+        json={
+            "name": "Vidora Folder Export",
+            "description": "Full archive preservation test",
+            "project_type": "rtl",
+            "top_module": "tb_mux2",
+            "language_standard": "2005",
+            "files": [
+                {
+                    "path": "rtl/mux2.v",
+                    "language": "verilog",
+                    "is_entrypoint": False,
+                    "content": "module mux2(input a, b, sel, output y); assign y = sel ? b : a; endmodule\n",
+                },
+                {
+                    "path": "tb/tb_mux2.v",
+                    "language": "verilog",
+                    "is_entrypoint": True,
+                    "content": (
+                        "`timescale 1ns/1ps\nmodule tb_mux2;\n  reg a=0, b=1, sel=0;\n  wire y;\n"
+                        "  mux2 dut(.a(a), .b(b), .sel(sel), .y(y));\n"
+                        "  initial begin\n"
+                        "    $dumpfile(\"dump.vcd\"); $dumpvars(0, tb_mux2);\n"
+                        "    #5 sel = 1; #5 $finish;\n"
+                        "  end\nendmodule\n"
+                    ),
+                },
+                {
+                    "path": "assets/pinout.txt",
+                    "language": "text",
+                    "is_entrypoint": False,
+                    "content": "PIN A -> SW0\nPIN Y -> LED0\n",
+                },
+                {
+                    "path": "docs/notes.md",
+                    "language": "markdown",
+                    "is_entrypoint": False,
+                    "content": "# MUX2 Design Notes\n",
+                },
+            ],
+        },
+    )
+    assert cp.status_code == 201
+    proj = cp.json()
+    proj_id = proj["id"]
+
+    # Attach simulation & VCD artifact when simulator is available
+    health = client.get("/api/health").json()
+    if health.get("simulatorAvailable"):
+        sim = client.post(
+            "/api/simulations/run",
+            json={
+                "project_id": proj_id,
+                "top_module": "tb_mux2",
+                "standard": "2005",
+                "files": [{"path": f["path"], "content": f["content"]} for f in proj["files"] if f["path"].endswith(".v")],
+            },
+        )
+        assert sim.status_code == 200
+        assert sim.json()["result"]["hasWaveform"] is True
+
+    # 3. Export ZIP, extract archive to disk via tmp_path, and verify structure & contents
+    exp = client.get(f"/api/projects/{proj_id}/export")
+    assert exp.status_code == 200
+    assert "application/zip" in exp.headers.get("content-type", "")
+
+    extract_dir = tmp_path / "extracted_project"
+    with zipfile.ZipFile(io.BytesIO(exp.content), "r") as zf:
+        zf.extractall(extract_dir)
+        names = set(zf.namelist())
+
+    assert "vidora.project.json" in names
+    assert "config/project.settings.json" in names
+    assert "rtl/mux2.v" in names
+    assert "tb/tb_mux2.v" in names
+    assert "assets/pinout.txt" in names
+    assert "docs/notes.md" in names
+
+    assert (extract_dir / "rtl" / "mux2.v").read_text(encoding="utf-8").startswith("module mux2")
+    assert (extract_dir / "tb" / "tb_mux2.v").read_text(encoding="utf-8").startswith("`timescale 1ns/1ps")
+    assert "PIN A -> SW0" in (extract_dir / "assets" / "pinout.txt").read_text(encoding="utf-8")
+    assert "# MUX2 Design Notes" in (extract_dir / "docs" / "notes.md").read_text(encoding="utf-8")
+
+    manifest = _json.loads((extract_dir / "vidora.project.json").read_text(encoding="utf-8"))
+    assert manifest["app"] == "VIDORA"
+    assert manifest["format"] == "vidora-project-v1"
+    assert manifest["topModule"] == "tb_mux2"
+
+    settings_cfg = _json.loads((extract_dir / "config" / "project.settings.json").read_text(encoding="utf-8"))
+    assert settings_cfg["languageStandard"] == "2005"
+
+    if health.get("simulatorAvailable"):
+        assert "resources/latest_simulation.json" in names
+        assert "resources/dump.vcd" in names
+        assert "$enddefinitions" in (extract_dir / "resources" / "dump.vcd").read_text(encoding="utf-8")
+
+    # 4. Re-import extracted ZIP -> preserves exact 4 project files & folder paths cleanly
+    imp = client.post(
+        "/api/projects/import",
+        files={"file": ("Vidora_Folder_Export.zip", exp.content, "application/zip")},
+    )
+    assert imp.status_code == 201
+    imported_paths = sorted(f["path"] for f in imp.json()["files"])
+    assert imported_paths == ["assets/pinout.txt", "docs/notes.md", "rtl/mux2.v", "tb/tb_mux2.v"]
+
+    # 5. Export & re-import a Blank Project cleanly
+    blank_cp = client.post("/api/projects", json={"name": "Empty From Template", "project_type": "rtl", "template": "blank"})
+    assert blank_cp.status_code == 201
+    blank_exp = client.get(f"/api/projects/{blank_cp.json()['id']}/export")
+    assert blank_exp.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(blank_exp.content), "r") as zf_blank:
+        assert "vidora.project.json" in zf_blank.namelist()
+        assert "main.v" in zf_blank.namelist()
+        assert zf_blank.read("main.v") == b""

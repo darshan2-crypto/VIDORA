@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import JSZip from 'jszip';
 
 test.describe('VIDORA Full-Stack End-to-End Integration', () => {
   test('exercises Projects CRUD, RTL simulation + VCD waveform, AI scoped patch, Circuit, FSM, Learn, and Challenges', async ({
@@ -618,6 +619,59 @@ test.describe('VIDORA Full-Stack End-to-End Integration', () => {
       await page.getByLabel('Active Project').selectOption(alpha.id);
       await expect(page.locator('.monaco-editor')).toContainText('module alpha_mux', { timeout: 15_000 });
       await expect(page.locator('.monaco-editor')).not.toContainText('beta_xor');
+
+      // 15. Verify corner ZIP Export in Saved Project AND Blank Workspace + Blank Project template option
+      const exportBtn = page.getByRole('button', { name: 'Export Project ZIP' });
+      await expect(exportBtn).toBeVisible();
+      const [savedDownload] = await Promise.all([page.waitForEvent('download'), exportBtn.click()]);
+      const savedStream = await savedDownload.createReadStream();
+      const savedParts: Uint8Array[] = [];
+      for await (const chunk of savedStream) {
+        savedParts.push(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk));
+      }
+      const savedZip = await JSZip.loadAsync(await new Blob(savedParts as BlobPart[]).arrayBuffer());
+      expect(savedZip.file('vidora.project.json')).not.toBeNull();
+      expect(savedZip.file('config/project.settings.json')).not.toBeNull();
+      const alphaContent = await savedZip.file('alpha_mux.v')?.async('string');
+      expect(alphaContent).toContain('module alpha_mux');
+
+      // Also test Blank Project option in New Project template selector creates an empty project
+      await page.getByRole('button', { name: 'New Project', exact: true }).click();
+      await expect(page.getByLabel('Starter Content (Optional)')).toContainText('Blank Project');
+      await expect(page.getByLabel('Starter Content (Optional)')).toHaveValue('blank');
+      await page.getByPlaceholder('e.g. Custom ALU Design').fill('E2E_Blank_Scratch');
+      await page.getByRole('button', { name: 'Create Project' }).click();
+      await expect(page.getByRole('button', { name: 'main.v' }).first()).toBeVisible({ timeout: 15_000 });
+      await expect(page.locator('.monaco-editor')).not.toContainText('alpha_mux');
+      expect(await getEditorText()).toBe('');
+      const createdBlankId = page.url().split('/playground/')[1] || '';
+
+      // Clean up blank created project
+      if (createdBlankId) {
+        await request.delete(`/api/projects/${createdBlankId}`).catch(() => {});
+      }
+
+      // Switch to Blank RTL Workspace and verify bottom-left Export Project ZIP works with nested folder structure
+      await page.goto('/playground');
+      await expect(page.locator('.monaco-editor')).toBeVisible({ timeout: 15_000 });
+      await expect(exportBtn).toBeVisible();
+      await page.getByRole('button', { name: 'New File' }).click();
+      await page.getByPlaceholder('module.v').fill('rtl/custom_gate.v');
+      await page.getByRole('button', { name: 'Add', exact: true }).click();
+      await page.locator('.monaco-editor .view-lines').first().click();
+      await page.keyboard.insertText('module custom_gate(input a, output y); assign y = ~a; endmodule\n');
+
+      const [blankDownload] = await Promise.all([page.waitForEvent('download'), exportBtn.click()]);
+      const blankStream = await blankDownload.createReadStream();
+      const blankParts: Uint8Array[] = [];
+      for await (const chunk of blankStream) {
+        blankParts.push(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk));
+      }
+      const blankZip = await JSZip.loadAsync(await new Blob(blankParts as BlobPart[]).arrayBuffer());
+      expect(blankZip.file('vidora.project.json')).not.toBeNull();
+      expect(blankZip.file('config/project.settings.json')).not.toBeNull();
+      const nestedCode = await blankZip.file('rtl/custom_gate.v')?.async('string');
+      expect(nestedCode).toContain('module custom_gate');
 
       expect(consoleErrors).toEqual([]);
     } finally {
