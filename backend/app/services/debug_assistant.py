@@ -503,6 +503,429 @@ def _retype_signal_decl(
     return code, changed
 
 
+_VERILOG_KEYWORDS = frozenset({
+    "module", "endmodule", "input", "output", "inout", "wire", "reg", "logic",
+    "signed", "unsigned", "integer", "real", "time", "genvar", "parameter",
+    "localparam", "defparam", "assign", "always", "always_comb", "always_ff",
+    "always_latch", "initial", "begin", "end", "if", "else", "for", "while",
+    "repeat", "forever", "case", "casex", "casez", "endcase", "default",
+    "function", "endfunction", "task", "endtask", "generate", "endgenerate",
+    "posedge", "negedge", "or", "and", "not", "nand", "nor", "xor", "xnor",
+    "buf", "return", "fork", "join", "wait", "disable", "specify", "endspecify",
+})
+
+
+def _sub_outside_strings(seg: str, transform) -> str:
+    """Apply transform only to non-string portions of a single line segment."""
+    parts = re.split(r'("(?:\\.|[^"\\])*")', seg)
+    for pi in range(0, len(parts), 2):
+        parts[pi] = transform(parts[pi])
+    return "".join(parts)
+
+
+_SUFFIX_NAME_KW = frozenset({"reg", "wire", "logic", "in", "out", "time"})
+
+
+def _join_space_broken_ident(phrase: str, allow_suffix_kw: bool = False) -> Optional[str]:
+    tokens = [t for t in re.split(r"\s+", phrase.strip()) if t]
+    if len(tokens) < 2:
+        return None
+    if not all(re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", t) for t in tokens):
+        return None
+    blocked_first = _VERILOG_KEYWORDS
+    blocked_rest = (_VERILOG_KEYWORDS - _SUFFIX_NAME_KW) if allow_suffix_kw else _VERILOG_KEYWORDS
+    if tokens[0].lower() in blocked_first or any(t.lower() in blocked_rest for t in tokens[1:]):
+        return None
+    joined = "_".join(t.strip("_") or t for t in tokens)
+    joined = re.sub(r"_+", "_", joined)
+    return joined
+
+
+def _repair_ocr_and_structure(
+    file_path: str,
+    content: str,
+    ctx_files: List[Dict[str, str]],
+    changes: List[str],
+) -> str:
+    """Repair common OCR/copy-paste corruptions, unwrapped headers, and broken testbench blocks."""
+    patched = content
+
+    # 1. Strip illegal trailing ';' on preprocessor directives such as `timescale 1ns/1ps;
+    ts_fixed, ts_cnt = re.subn(
+        r"^(\s*`(?:timescale|define|include)\s+[^;\r\n]+?)\s*;(\s*(?://.*)?)$",
+        r"\1\2",
+        patched,
+        flags=re.MULTILINE,
+    )
+    if ts_cnt > 0 and ts_fixed != patched:
+        patched = ts_fixed
+        changes.append("Removed illegal ';' after compiler directive (e.g. `timescale).")
+
+    # 2. Quarantine garbled orphaned display/string fragments at statement level (e.g. leading `%0d", ...`)
+    #    and repair broken/unclosed $display/$monitor strings + OCR task names.
+    q_lines = patched.splitlines(keepends=True)
+    quarantined = 0
+    display_repaired = 0
+    for qi, raw_q in enumerate(q_lines):
+        m_qe = re.match(r"^(.*?)(\r?\n)?$", raw_q)
+        body_q = m_qe.group(1) if m_qe else raw_q
+        eol_q = (m_qe.group(2) or "") if m_qe else ""
+        stripped_q = body_q.strip()
+        if not stripped_q or stripped_q.startswith("//"):
+            continue
+
+        # Orphaned fragment starting with `%0d"` / `",` outside any display call
+        if (
+            re.match(r'^%[0-9]*[a-zA-Z]*"', stripped_q)
+            or ('%0d"' in stripped_q and not re.search(r"(?:\$|[sS])(?:display|dlsplay|dispaly|dispay|monitor|write|strobe|fdisplay|fwrite|sformat)\s*\(", stripped_q))
+        ):
+            indent_q = body_q[: len(body_q) - len(body_q.lstrip())]
+            q_lines[qi] = f"{indent_q}// [AI quarantined garbled OCR fragment]: {stripped_q}{eol_q}"
+            quarantined += 1
+            continue
+
+        # Normalize OCR task/keyword glitches like Sdisplay/sdisplay and $stop:/$finish:
+        fixed_q = body_q
+        fixed_q = _sub_outside_strings(
+            fixed_q,
+            lambda s: re.sub(
+                r"(?<![a-zA-Z0-9_$])[sS](?:display|dlsplay|dispaly|dispay)\b|\$dlsplay\b",
+                "$display",
+                s,
+            ),
+        )
+        fixed_q = _sub_outside_strings(
+            fixed_q,
+            lambda s: re.sub(r"(?<![a-zA-Z0-9_$])[sS]monitor\b", "$monitor", s),
+        )
+        fixed_q = _sub_outside_strings(
+            fixed_q,
+            lambda s: re.sub(r"(\$(?:stop|finish))\s*:", r"\1;", s),
+        )
+
+        # Fix unclosed string literals inside $display/$monitor/$write/$strobe calls
+        if re.search(r"\$(?:display|monitor|write|strobe)\s*\(", fixed_q):
+            # Split off obvious trailing `// comment` when quotes are unbalanced
+            quote_count = len(re.findall(r'(?<!\\)"', fixed_q))
+            cmt_tail = ""
+            code_part = fixed_q
+            if quote_count % 2 == 1:
+                m_tail_cmt = re.search(r"(\s+//[^\r\n]*)$", code_part)
+                if m_tail_cmt:
+                    cmt_tail = m_tail_cmt.group(1)
+                    code_part = code_part[: m_tail_cmt.start(1)]
+                code_part = re.sub(r"\\+\s+(?=%|$)", r"\\t ", code_part)
+                code_part = code_part.replace("%@d", "%0d").replace("\\E", "\\t")
+                # Replace stray `]` right before `%` table column if used instead of `|`
+                code_part = re.sub(r"\s+\]\s+(?=%[bhdoxBHD])", " | ", code_part)
+                code_part = re.sub(r"\s*;\s*$", "", code_part.rstrip())
+                if not code_part.endswith('"'):
+                    code_part = code_part + '"'
+                if not code_part.endswith(");"):
+                    code_part = code_part + ");"
+                fixed_q = code_part + cmt_tail
+                display_repaired += 1
+        if fixed_q != body_q:
+            if display_repaired == 0 and fixed_q != body_q:
+                display_repaired += 1
+            q_lines[qi] = fixed_q + eol_q
+    if quarantined > 0 or display_repaired > 0:
+        patched = "".join(q_lines)
+        if quarantined > 0:
+            changes.append(f"Quarantined {quarantined} garbled non-Verilog OCR fragment line(s).")
+        if display_repaired > 0:
+            changes.append("Repaired broken '$display'/'$stop' syntax or unclosed string literal(s).")
+
+    # 3. Repair OCR radix/binary literals (`1'bl` -> `1'b1`, `8 bo` -> `8'b0`, `4 b0101` -> `4'b0101`)
+    lit_lines = patched.splitlines(keepends=True)
+    lit_changed = False
+    for li, raw_l in enumerate(lit_lines):
+        m_lc = re.match(r"^(.*?)(\s*//[^\r\n]*)?(\r?\n)?$", raw_l)
+        seg = m_lc.group(1) if m_lc else raw_l
+        cmt = (m_lc.group(2) or "") if m_lc else ""
+        eol = (m_lc.group(3) or "") if m_lc else ""
+
+        def _fix_lits(s: str) -> str:
+            def _norm_bin(m: re.Match) -> str:
+                w, rad, bits = m.group(1), m.group(2).lower(), m.group(3)
+                if re.search(r"[oOlI]", bits) or "'" not in m.group(0) or " " in m.group(0):
+                    norm = bits.replace("o", "0").replace("O", "0").replace("l", "1").replace("I", "1")
+                    return f"{w}'{rad}{norm}"
+                return m.group(0)
+
+            s = re.sub(r"\b(\d+)\s*'\s*([bB])\s*([01xXzZoOlI_]+)\b", _norm_bin, s)
+            s = re.sub(r"\b(\d+)\s+([bB])([oO01lI][01oOlI]{0,31})\b", _norm_bin, s)
+            return s
+
+        new_seg = _sub_outside_strings(seg, _fix_lits)
+        if new_seg != seg:
+            lit_lines[li] = new_seg + cmt + eol
+            lit_changed = True
+    if lit_changed:
+        patched = "".join(lit_lines)
+        changes.append("Corrected OCR bit literals (e.g. '8 bo' -> 8'b0, '1'bl' -> 1'b1).")
+
+    # 4. Join space-broken multi-word identifiers (`shift add multiplier`, `prod reg`, `a tb`, etc.)
+    ident_map: Dict[str, str] = {}
+    all_scan_texts = [patched] + [str(cf.get("content") or "") for cf in ctx_files]
+    for src_txt in all_scan_texts:
+        # Existing underscore identifiers suggest space-split forms elsewhere
+        for uid in re.findall(r"\b([a-zA-Z][a-zA-Z0-9]*(?:_[a-zA-Z0-9]+)+)\b", src_txt):
+            parts = uid.split("_")
+            if (
+                len(parts) >= 2
+                and parts[0].lower() not in _VERILOG_KEYWORDS
+                and not any(p.lower() in (_VERILOG_KEYWORDS - _SUFFIX_NAME_KW) for p in parts[1:])
+            ):
+                ident_map[" ".join(parts)] = uid
+            # Also handle partially joined forms like `tb_shift_add multiplier`
+            if len(parts) >= 3:
+                for split_at in range(1, len(parts)):
+                    ident_map["_".join(parts[:split_at]) + " " + "_".join(parts[split_at:])] = uid
+        # Module headers with space-broken module name
+        for mh in re.finditer(r"^\s*module\s+([^\r\n(#;]+)", src_txt, re.MULTILINE):
+            mod_phrase = re.sub(r"//.*$", "", mh.group(1)).strip()
+            joined_m = _join_space_broken_ident(mod_phrase, allow_suffix_kw=True)
+            if joined_m:
+                ident_map[mod_phrase] = joined_m
+        # Declarations with space-broken variable names (e.g. `reg [7:0] prod reg;`)
+        for dm in re.finditer(
+            r"^\s*(?:input|output|inout|wire|reg|logic|integer)(?:\s+(?:wire|reg|logic|signed|unsigned))?\s*(?:\[[^\]]+\]\s*)?([a-zA-Z_]\w*(?:\s+[a-zA-Z_]\w*)+)\s*(?:,|;|//|$)",
+            src_txt,
+            re.MULTILINE,
+        ):
+            decl_phrase = dm.group(1).strip()
+            joined_d = _join_space_broken_ident(decl_phrase, allow_suffix_kw=True)
+            if joined_d:
+                ident_map[decl_phrase] = joined_d
+        # Instantiation with space-broken module type (`shift add multiplier dut (`)
+        for im in re.finditer(
+            r"^\s*([a-zA-Z_]\w*(?:\s+[a-zA-Z_]\w*)+)\s+([a-zA-Z_]\w*)\s*\(",
+            src_txt,
+            re.MULTILINE,
+        ):
+            mod_phr, inst_tok = im.group(1).strip(), im.group(2).strip()
+            if inst_tok.lower() not in _VERILOG_KEYWORDS:
+                joined_im = _join_space_broken_ident(mod_phr)
+                if joined_im:
+                    ident_map[mod_phr] = joined_im
+
+    if ident_map:
+        # Sort longest phrases first so multi-word module names match before shorter substrings
+        ordered_phrases = sorted(ident_map.items(), key=lambda kv: len(kv[0]), reverse=True)
+        id_lines = patched.splitlines(keepends=True)
+        id_changed = False
+        fixed_ident_pairs: List[str] = []
+        for ii, raw_i in enumerate(id_lines):
+            m_ic = re.match(r"^(.*?)(\s*//[^\r\n]*)?(\r?\n)?$", raw_i)
+            seg = m_ic.group(1) if m_ic else raw_i
+            cmt = (m_ic.group(2) or "") if m_ic else ""
+            eol = (m_ic.group(3) or "") if m_ic else ""
+
+            def _join_idents(s: str) -> str:
+                out_s = s
+                for bad_phr, good_id in ordered_phrases:
+                    pat = rf"(?<![a-zA-Z0-9_]){re.escape(bad_phr).replace(r'\ ', r'[ \t]+')}(?![a-zA-Z0-9_])"
+                    ns, cnt = re.subn(pat, good_id, out_s)
+                    if cnt > 0 and ns != out_s:
+                        out_s = ns
+                        label = f"'{bad_phr}' -> '{good_id}'"
+                        if label not in fixed_ident_pairs:
+                            fixed_ident_pairs.append(label)
+                return out_s
+
+            new_seg = _sub_outside_strings(seg, _join_idents)
+            if new_seg != seg:
+                id_lines[ii] = new_seg + cmt + eol
+                id_changed = True
+        if id_changed:
+            patched = "".join(id_lines)
+            changes.append("Joined space-split identifier(s): " + ", ".join(fixed_ident_pairs[:6]) + ".")
+
+    # 5. Bind missing integer loop variable (`integer;` -> `integer i;`, or add `integer i;` for undeclared `for` var)
+    for_vars: List[str] = []
+    for fm in re.finditer(r"\bfor\s*\(\s*([a-zA-Z_]\w*)\s*=", patched):
+        fv = fm.group(1)
+        if fv not in for_vars:
+            for_vars.append(fv)
+    if re.search(r"^\s*integer\s*;\s*(?://.*)?$", patched, re.MULTILINE):
+        vars_decl = ", ".join(for_vars) if for_vars else "i"
+        new_int, int_cnt = re.subn(
+            r"^(\s*integer)\s*;(\s*(?://.*)?)$",
+            rf"\1 {vars_decl};\2",
+            patched,
+            count=1,
+            flags=re.MULTILINE,
+        )
+        if int_cnt > 0 and new_int != patched:
+            patched = new_int
+            changes.append(f"Added missing variable name '{vars_decl}' to bare 'integer;' declaration.")
+
+    # 6. Wrap unwrapped ANSI module headers (`module name\n input ...\n output ...` lacking `(` and `);`)
+    hdr_lines = patched.splitlines(keepends=True)
+    hdr_changed = False
+    hi = 0
+    while hi < len(hdr_lines):
+        raw_h = hdr_lines[hi]
+        m_hc = re.match(r"^(.*?)(\s*//[^\r\n]*)?(\r?\n)?$", raw_h)
+        h_seg = (m_hc.group(1) if m_hc else raw_h).rstrip()
+        h_cmt = (m_hc.group(2) or "") if m_hc else ""
+        h_eol = (m_hc.group(3) or "") if m_hc else ""
+        if re.match(r"^\s*module\s+[a-zA-Z_]\w*\s*$", h_seg):
+            port_indices: List[int] = []
+            scan = hi + 1
+            while scan < len(hdr_lines):
+                sc_code = re.sub(r"//.*$", "", hdr_lines[scan]).strip()
+                if not sc_code:
+                    scan += 1
+                    continue
+                if re.match(r"^(?:input|output|inout)\b", sc_code):
+                    port_indices.append(scan)
+                    scan += 1
+                    continue
+                break
+            if port_indices:
+                hdr_lines[hi] = h_seg + " (" + h_cmt + (h_eol or "\n")
+                for p_pos, pi in enumerate(port_indices):
+                    mp = re.match(r"^(.*?)(\s*//[^\r\n]*)?(\r?\n)?$", hdr_lines[pi])
+                    p_seg = (mp.group(1) if mp else hdr_lines[pi]).rstrip()
+                    p_cmt = (mp.group(2) or "") if mp else ""
+                    p_eol = (mp.group(3) or "") if mp else ""
+                    if p_pos < len(port_indices) - 1:
+                        p_seg = re.sub(r";\s*$", ",", p_seg)
+                        if not p_seg.endswith(","):
+                            p_seg += ","
+                        hdr_lines[pi] = p_seg + p_cmt + (p_eol or "\n")
+                    else:
+                        p_seg = re.sub(r"[,;]\s*$", "", p_seg)
+                        hdr_lines[pi] = p_seg + p_cmt + (p_eol or "\n") + ");\n"
+                hdr_changed = True
+                changes.append("Wrapped unwrapped ANSI module port list in '( ... );'.")
+                hi = port_indices[-1] + 1
+                continue
+        hi += 1
+    if hdr_changed:
+        patched = "".join(hdr_lines)
+
+    # Declare any remaining undeclared `for (i = ...)` loop variable right after module header
+    for fv in for_vars:
+        if not re.search(rf"\b(?:integer|genvar|reg|wire|logic|int)\b[^;]*\b{re.escape(fv)}\b", patched):
+            mh_end = re.search(r"\bmodule\s+\w+[\s\S]*?\);\s*\n|\bmodule\s+\w+\s*;\s*\n", patched)
+            if mh_end:
+                patched = patched[: mh_end.end()] + f"    integer {fv};\n" + patched[mh_end.end() :]
+                changes.append(f"Declared missing loop variable 'integer {fv};'.")
+
+    # 7. Repair missing leading '.' on named port connections (`b(b_tb),` -> `.b(b_tb),`)
+    #    and close unclosed module instantiations (`dut (\n .a(a)\n initial begin` -> inserts `);`)
+    inst_lines = patched.splitlines(keepends=True)
+    inst_changed = False
+    in_inst = False
+    inst_has_dot_port = False
+    last_port_line_idx = -1
+    inst_closed_added = False
+    inst_dot_added = False
+    ii = 0
+    while ii < len(inst_lines):
+        raw_il = inst_lines[ii]
+        il_code = re.sub(r"//.*$", "", raw_il).strip()
+        if not il_code:
+            ii += 1
+            continue
+        if not in_inst:
+            if (
+                re.match(r"^[a-zA-Z_]\w*(?:\s*#\s*\([^;]*\))?\s+[a-zA-Z_]\w*\s*\(\s*$", il_code)
+                and not re.match(r"^(?:module|function|task|for|if|else|while|case[xz]?|always|initial|assign|wire|reg|logic)\b", il_code)
+            ):
+                in_inst = True
+                inst_has_dot_port = False
+                last_port_line_idx = -1
+            ii += 1
+            continue
+
+        # Currently inside an open module instantiation
+        if re.match(r"^\)\s*;", il_code) or il_code.endswith(");"):
+            in_inst = False
+            ii += 1
+            continue
+
+        if re.match(r"^(?:initial|always(?:_ff|_comb|_latch)?|assign|reg|wire|logic|integer|localparam|parameter|endmodule|module)\b", il_code):
+            # Instantiation was left unclosed right before this statement!
+            if last_port_line_idx >= 0:
+                mp = re.match(r"^(.*?)(\s*//[^\r\n]*)?(\r?\n)?$", inst_lines[last_port_line_idx])
+                p_seg = (mp.group(1) if mp else inst_lines[last_port_line_idx]).rstrip()
+                p_cmt = (mp.group(2) or "") if mp else ""
+                p_eol = (mp.group(3) or "") if mp else ""
+                p_seg = re.sub(r",\s*$", "", p_seg)
+                inst_lines[last_port_line_idx] = p_seg + p_cmt + (p_eol or "\n") + ");\n"
+                inst_changed = True
+                inst_closed_added = True
+            in_inst = False
+            ii += 1
+            continue
+
+        if re.match(r"^\.[a-zA-Z_]\w*\s*\([^)]*\)", il_code):
+            inst_has_dot_port = True
+            last_port_line_idx = ii
+        elif re.match(r"^[a-zA-Z_]\w*\s*\([^)]+\)\s*,?$", il_code):
+            pm_bare = re.match(r"^(\s*)([a-zA-Z_]\w*\s*\([^)]+\)\s*,?)(\s*(?://.*)?\r?\n?)$", raw_il)
+            if pm_bare and pm_bare.group(2).split("(")[0].strip() not in _VERILOG_KEYWORDS:
+                if inst_has_dot_port or any(
+                    re.match(r"^\s*\.[a-zA-Z_]\w*\s*\(", re.sub(r"//.*$", "", inst_lines[lk]))
+                    for lk in range(ii + 1, min(len(inst_lines), ii + 10))
+                ):
+                    inst_lines[ii] = f"{pm_bare.group(1)}.{pm_bare.group(2)}{pm_bare.group(3)}"
+                    inst_has_dot_port = True
+                    inst_changed = True
+                    inst_dot_added = True
+                last_port_line_idx = ii
+        ii += 1
+
+    if inst_changed:
+        patched = "".join(inst_lines)
+        if inst_dot_added:
+            changes.append("Added missing '.' prefix on named port connection in module instantiation.")
+        if inst_closed_added:
+            changes.append("Closed unclosed module instantiation with ');'.")
+
+    # 8. Bind missing arguments into `$display` / `$monitor` lines left empty by OCR truncation
+    decl_sigs_tb: List[str] = []
+    for dm in re.finditer(r"^\s*(?:reg|wire|logic)(?:\s+signed)?(?:\s*\[[^\]]+\])?\s+([a-zA-Z_]\w*(?:\s*,\s*[a-zA-Z_]\w*)*)\s*;", patched, re.MULTILINE):
+        for sn in dm.group(1).split(","):
+            s_clean = sn.strip()
+            if s_clean and s_clean not in decl_sigs_tb:
+                decl_sigs_tb.append(s_clean)
+    if decl_sigs_tb:
+        disp_lines = patched.splitlines(keepends=True)
+        disp_arg_changed = False
+        for di, raw_dl in enumerate(disp_lines):
+            md = re.match(r'^(\s*\$(?:display|monitor|write)\s*\(\s*"([^"]*)"\s*)(\)\s*;.*)$', raw_dl.rstrip("\r\n"))
+            if not md:
+                continue
+            fmt_str = md.group(2)
+            specs = re.findall(r"%[0-9]*[bBdDhHoOxXtTsS]", fmt_str)
+            if not specs:
+                continue
+            bind_args: List[str] = []
+            sig_cursor = 0
+            for idx_sp, sp in enumerate(specs):
+                if idx_sp == 0 and (sp.lower().endswith("d") or sp.lower().endswith("t")) and ("ns" in fmt_str.lower() or "time" in fmt_str.lower()):
+                    bind_args.append("$time")
+                elif sig_cursor < len(decl_sigs_tb):
+                    bind_args.append(decl_sigs_tb[sig_cursor])
+                    sig_cursor += 1
+                else:
+                    bind_args.append(decl_sigs_tb[-1])
+            if bind_args:
+                eol_d = "\n" if raw_dl.endswith("\n") else ""
+                disp_lines[di] = f"{md.group(1)}, {', '.join(bind_args)}{md.group(3)}{eol_d}"
+                disp_arg_changed = True
+        if disp_arg_changed:
+            patched = "".join(disp_lines)
+            changes.append("Supplied matching signal arguments to '$display' format string(s).")
+
+    return patched
+
+
 def _apply_deterministic_rtl_fixes(
     file_path: str,
     content: str,
@@ -516,9 +939,8 @@ def _apply_deterministic_rtl_fixes(
     changes: List[str] = []
     q_lower = (user_question or "").lower()
     ctx_files = context_files or []
-    is_tb = "tb_" in file_path.lower() or "_tb" in file_path.lower() or "initial begin" in patched
 
-    # 00. Clean invisible/Unicode copy-paste characters (BOM, smart quotes, Unicode minus) & common keyword typos
+    # 00. Clean invisible/Unicode copy-paste characters (BOM, smart quotes, Unicode minus) & OCR/structure repairs
     cleaned_unicode = (
         patched.replace("\ufeff", "")
         .replace("\u200b", "")
@@ -538,16 +960,17 @@ def _apply_deterministic_rtl_fixes(
     kw_typos: Tuple[Tuple[str, str, str], ...] = (
         (r"['`]\s*timescal\b", "`timescale", "`timescale"),
         (r"'\s*timescale\b", "`timescale", "`timescale"),
-        (r"\bmoduel\b", "module", "module"),
-        (r"\bendmoduel\b", "endmodule", "endmodule"),
+        (r"\bmoduel\b|\bmoduie\b|\bmodui\b", "module", "module"),
+        (r"\bendmoduel\b|\bendmodul\b|\bendmoduie\b", "endmodule", "endmodule"),
         (r"\bend\s+module\b", "endmodule", "endmodule"),
         (r"\bend\s+case\b", "endcase", "endcase"),
-        (r"\balwyas\b", "always", "always"),
-        (r"\bbegni\b|\bbeign\b", "begin", "begin"),
+        (r"\balwyas\b|\baiways\b", "always", "always"),
+        (r"\bbeqin\b|\bbegni\b|\bbeign\b|\bbegln\b", "begin", "begin"),
         (r"\bwrie\b|\bwier\b", "wire", "wire"),
         (r"\brge\b", "reg", "reg"),
+        (r"\binterger\b|\blnteger\b", "integer", "integer"),
         (r"\bassgin\b|\basgin\b", "assign", "assign"),
-        (r"\binital\b|\bintial\b", "initial", "initial"),
+        (r"\binital\b|\bintial\b|\binitiai\b|\blnitial\b", "initial", "initial"),
         (r"\bposedeg\b|\bposdge\b", "posedge", "posedge"),
         (r"\bnegedeg\b|\bnegdge\b", "negedge", "negedge"),
         (r"\bendcas\b", "endcase", "endcase"),
@@ -565,18 +988,33 @@ def _apply_deterministic_rtl_fixes(
         k_seg = m_kc.group(1) if m_kc else raw_kw
         k_cmt = (m_kc.group(2) or "") if m_kc else ""
         k_eol = (m_kc.group(3) or "") if m_kc else ""
-        k_new = k_seg
-        for pat, rep, label in kw_typos:
-            k_sub, k_cnt = re.subn(pat, rep, k_new)
-            if k_cnt > 0:
-                k_new = k_sub
-                if label not in fixed_kw_names:
-                    fixed_kw_names.append(label)
+
+        def _apply_kw(s: str) -> str:
+            cur = s
+            for pat, rep, label in kw_typos:
+                k_sub, k_cnt = re.subn(pat, rep, cur)
+                if k_cnt > 0:
+                    cur = k_sub
+                    if label not in fixed_kw_names:
+                        fixed_kw_names.append(label)
+            return cur
+
+        k_new = _sub_outside_strings(k_seg, _apply_kw)
         if k_new != k_seg:
             kw_lines[ki] = k_new + k_cmt + k_eol
     if fixed_kw_names:
         patched = "".join(kw_lines)
         changes.append("Corrected Verilog keyword/system-task typo(s): " + ", ".join(fixed_kw_names) + ".")
+
+    patched = _repair_ocr_and_structure(file_path, patched, ctx_files, changes)
+    is_tb = (
+        "tb_" in file_path.lower()
+        or "_tb" in file_path.lower()
+        or bool(re.search(r"\binitial\b", patched))
+        or "$dumpfile" in patched
+        or "$stop" in patched
+        or "$finish" in patched
+    )
 
     # 0. Fix sign/operator typos (=<, = <, < =, <== -> <= ; =>, = >, > = -> >= ; =! -> != in conditions ; '=' in if/while)
     op_lines = patched.splitlines(keepends=True)
@@ -1158,12 +1596,29 @@ def _apply_deterministic_rtl_fixes(
     # 2c. Context-aware DUT module-type and port-name typo repair using project context_files
     project_mods: Dict[str, dict] = {}
     for pf in [{"path": file_path, "content": patched}] + ctx_files:
-        sig_info = _extract_module_signature(pf.get("content") or "")
+        pf_txt = pf.get("content") or ""
+        if pf.get("path") != file_path and pf_txt:
+            pf_txt = _repair_ocr_and_structure(str(pf.get("path") or ""), pf_txt, [], [])
+        sig_info = _extract_module_signature(pf_txt)
         if sig_info and sig_info.get("name"):
             project_mods[sig_info["name"]] = sig_info
 
-    for um in re.finditer(r"error:\s*Unknown module (?:type|name):?\s*[`'\"]*([a-zA-Z_]\w*)[`'\"]*", compile_stderr, re.IGNORECASE):
-        bad_mod = um.group(1)
+    # Static + compiler-driven mismatched DUT module-type repair in testbenches
+    bad_mod_cands: List[str] = [
+        um.group(1)
+        for um in re.finditer(r"error:\s*Unknown module (?:type|name):?\s*[`'\"]*([a-zA-Z_]\w*)[`'\"]*", compile_stderr, re.IGNORECASE)
+    ]
+    if is_tb:
+        for inst_hdr_m in re.finditer(
+            r"^\s*([a-zA-Z_]\w*)\s+(?:#\s*\([^;]*\)\s*)?([a-zA-Z_]\w*)\s*\(",
+            patched,
+            re.MULTILINE,
+        ):
+            mod_ref = inst_hdr_m.group(1)
+            if mod_ref.lower() not in _VERILOG_KEYWORDS and mod_ref not in project_mods and mod_ref not in bad_mod_cands:
+                bad_mod_cands.append(mod_ref)
+
+    for bad_mod in bad_mod_cands:
         cand_names = [mn for mn in project_mods.keys() if mn != bad_mod]
         if cand_names:
             norm_map = {re.sub(r"_", "", c).lower(): c for c in cand_names}
@@ -1244,11 +1699,16 @@ def _apply_deterministic_rtl_fixes(
                         patched = new_w
                         changes.append(f"Changed DUT output wire '{sig_bound}' from reg to wire.")
 
-    # 3. Declare undeclared signal inside module (skip $dumpvars roots, infer width & wire/reg from context)
+    # 3. Declare undeclared signal inside module (skip $dumpvars roots and diagnostic prose words like 'list')
     undecl_sigs: List[str] = []
-    for m in re.finditer(r"(?:Unable to bind wire/reg/memory|Variable|Signal|Identifier)\s+[`'\"]*([a-zA-Z_]\w*)[`'\"]*", compile_stderr, re.IGNORECASE):
-        s_nm = m.group(1)
-        if s_nm not in undecl_sigs:
+    _non_sig_words = _VERILOG_KEYWORDS | {"list", "name", "declaration", "statement", "expression", "type", "syntax", "port", "variable", "signal", "identifier"}
+    for m in re.finditer(
+        r"(?:Unable to bind wire/reg/memory\s+[`'\"]+([a-zA-Z_]\w*)|error:\s*(?:Variable|Signal|Identifier)\s+[`'\"]+([a-zA-Z_]\w*)[`'\"]+|Undeclared\s+(?:signal|wire|reg|identifier)\s+[`'\"]*([a-zA-Z_]\w*))",
+        compile_stderr,
+        re.IGNORECASE,
+    ):
+        s_nm = m.group(1) or m.group(2) or m.group(3)
+        if s_nm and s_nm.lower() not in _non_sig_words and s_nm not in undecl_sigs:
             undecl_sigs.append(s_nm)
     for sig in undecl_sigs:
         if sig in dumpvars_fixed_syms or re.search(rf"\$dumpvars\s*\([^;]*\b{re.escape(sig)}\b", patched):
@@ -2925,6 +3385,21 @@ def generate_scoped_ai_assist(
             if det_patched != target_file_content:
                 patched_content = det_patched
                 summary = " ".join(changes)
+                if safe_target.lower().endswith((".v", ".sv")):
+                    post_files = [{"path": safe_target, "content": det_patched}] + [
+                        f for f in context_files if f.get("path") != safe_target
+                    ]
+                    post_compile_err = _run_live_compile_check(post_files)
+                    post_diags = analyze_compile_and_rtl(post_files, post_compile_err, sim_stderr)
+                    target_base = os.path.basename(safe_target.replace("\\", "/"))
+                    seen_keys = {(d.get("title"), d.get("file"), d.get("line")) for d in diagnostics}
+                    for pd in post_diags:
+                        pd_base = os.path.basename(str(pd.get("file") or "").replace("\\", "/"))
+                        if pd.get("severity") == "error" and pd_base and pd_base != target_base:
+                            key = (pd.get("title"), pd.get("file"), pd.get("line"))
+                            if key not in seen_keys:
+                                diagnostics.append(pd)
+                                seen_keys.add(key)
 
             diag_lines = [f"- [{d['severity'].upper()}] {d['title']}: {d['explanation']} Fix: {d['suggestion']}" for d in diagnostics[:5]]
             q_ans, q_code, q_prov = ("", "", "builtin-rtl-engine")

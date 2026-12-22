@@ -242,7 +242,7 @@ export const DebugAssistantPanel: React.FC<DebugAssistantPanelProps> = ({
               const isPassiveQuestionOnly =
                 trimmed.length > 0 &&
                 /^\s*(?:what|why|how|explain|describe|compare|difference|tell me|can you explain)\b/i.test(trimmed) &&
-                !/(?:fix|correct|repair|auto|patch|solve|debug|error|sign|testbench|bug|syntax|timescale|vcd|dump|finish)/i.test(
+                !/(?:fix|correct|repair|auto|patch|solve|debug|error|wrong|issue|mistake|broken|fail|sign|testbench|bug|syntax|timescale|vcd|dump|finish|edit|update|not\s+work)/i.test(
                   trimmed,
                 );
               runAssist(undefined, 'debug', !isPassiveQuestionOnly);
@@ -448,13 +448,19 @@ export const DebugAssistantPanel: React.FC<DebugAssistantPanelProps> = ({
                   Proposed Edit ({assistResult.targetFile}):
                 </span>
                 {onApplyScopedEdit && (
-                  <button
-                    type="button"
-                    onClick={handleApplyPatch}
-                    className="inline-flex items-center gap-1 px-3 py-1 rounded bg-emerald-500 text-slate-950 font-semibold hover:bg-emerald-400"
-                  >
-                    <Check className="w-3.5 h-3.5" /> Apply Edit to {assistResult.targetFile}
-                  </button>
+                  appliedBanner ? (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[11px] font-mono">
+                      <Check className="w-3 h-3" /> Applied to Editor
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={handleApplyPatch}
+                      className="inline-flex items-center gap-1 px-3 py-1 rounded bg-emerald-500 text-slate-950 font-semibold hover:bg-emerald-400"
+                    >
+                      <Check className="w-3.5 h-3.5" /> Apply Edit to {assistResult.targetFile}
+                    </button>
+                  )
                 )}
               </div>
               <pre className="p-2.5 rounded bg-[#0d1117] border border-[#263042] font-mono text-[11px] overflow-x-auto leading-relaxed">

@@ -994,3 +994,105 @@ def test_ask_ai_repairs_testbench_comma_decls_signs_loops_and_typos(client):
     assert sim_fsm.status_code == 200 and sim_fsm.json()["result"]["success"] is True, sim_fsm.json()
 
 
+def test_ocr_broken_rtl_and_testbench_full_repair_and_simulation(client):
+    ocr_dut = (
+        "module shift add multiplier\n"
+        "input [3:0] a,\n"
+        "input [3:0] b,\n"
+        "output [7:0] product\n"
+        "reg [7:0] prod reg;\n"
+        "integer;\n"
+        "always @* begin\n"
+        "  prod reg = 8 bo;\n"
+        "  for (i = 0; i < 4; i = i + 1) begin\n"
+        "    if (b[i] == 1'bl) begin\n"
+        "      prod reg = prod_reg + (a << i);\n"
+        "    end\n"
+        "  end\n"
+        "end\n"
+        "assign product = prod reg;\n"
+        "endmodule\n"
+    )
+    ocr_tb = (
+        "`timescale 1ns/1ps;\n"
+        "module tb_shift_add multiplier;\n"
+        "reg [3:0] a tb;\n"
+        "reg [3:0] b tb;\n"
+        "wire [7:0] product tb;\n"
+        "shift add multiplier dut (\n"
+        ".a(a tb),\n"
+        "b(b tb),\n"
+        ".product(product_tb)\n"
+        '%0d", $time, a tb, b tb, product tb);\n'
+        "initial beqin\n"
+        '  $display("Header"); $display("--\n'
+        "  a_tb = 4'b0010; b_tb = 4'b0011; #10;\n"
+        '  $display("%0dns:\\E %b\\t %b\\t | %b\\t;\n'
+        "  a tb = 4'b1111; b tb = 4'b1111; #10;\n"
+        '  Sdisplay("%0dns:\\t %b\\t %b\\t | %b\\t // End sim\n'
+        "  #10;\n"
+        "  $stop:\n"
+        "end\n"
+        "endmodule\n"
+    )
+
+    dut_res = client.post(
+        "/api/debug/assist",
+        json={
+            "target_file_path": "mult.v",
+            "target_file_content": ocr_dut,
+            "context_files": [{"path": "tb_mult.v", "content": ocr_tb}],
+            "user_question": "fix",
+            "assist_mode": "debug",
+        },
+    )
+    assert dut_res.status_code == 200
+    dut_body = dut_res.json()
+    assert dut_body["hasPatch"] is True
+    fixed_dut = dut_body["patchedContent"]
+    assert "module shift_add_multiplier (" in fixed_dut
+    assert "reg [7:0] prod_reg;" in fixed_dut
+    assert "integer i;" in fixed_dut
+    assert "8'b0" in fixed_dut
+    assert "1'b1" in fixed_dut
+    assert "reg list;" not in fixed_dut
+
+    tb_res = client.post(
+        "/api/debug/assist",
+        json={
+            "target_file_path": "tb_mult.v",
+            "target_file_content": ocr_tb,
+            "context_files": [{"path": "mult.v", "content": fixed_dut}],
+            "user_question": "fix",
+            "assist_mode": "debug",
+        },
+    )
+    assert tb_res.status_code == 200
+    tb_body = tb_res.json()
+    assert tb_body["hasPatch"] is True
+    fixed_tb = tb_body["patchedContent"]
+    assert "module tb_shift_add_multiplier;" in fixed_tb
+    assert ".b(b_tb)," in fixed_tb
+    assert ");" in fixed_tb
+    assert "$stop;" in fixed_tb
+    assert "reg list;" not in fixed_tb
+
+    sim_res = client.post(
+        "/api/simulations/run",
+        json={
+            "top_module": "tb_shift_add_multiplier",
+            "standard": "2005",
+            "files": [
+                {"path": "mult.v", "content": fixed_dut},
+                {"path": "tb_mult.v", "content": fixed_tb},
+            ],
+        },
+    )
+    assert sim_res.status_code == 200
+    sim_body = sim_res.json()
+    assert sim_body["result"]["success"] is True, sim_body
+    assert "11100001" in sim_body["result"]["simStdout"]
+    assert sim_body["waveform"] is not None
+
+
+
