@@ -1,0 +1,4 @@
+{$VIDORA_DOMAIN::80} {
+  encode zstd gzip
+  reverse_proxy vidora:7860
+}

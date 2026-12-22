@@ -1,0 +1,51 @@
+services:
+  vidora:
+    image: ghcr.io/darshan2-crypto/vidora:latest
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: vidora-public
+    restart: unless-stopped
+    environment:
+      APP_ENV: production
+      PORT: "7860"
+      SECRET_KEY: ${SECRET_KEY:?Set a random SECRET_KEY in .env}
+      ALLOW_LOCAL_DEV_MODE: ${ALLOW_LOCAL_DEV_MODE:-true}
+      REMOTE_ACCESS_GATE_ENABLED: "false"
+      SERVE_FRONTEND_DIST: "true"
+      FRONTEND_DIST_DIR: /app/frontend-dist
+      SIMULATOR_MODE: native
+      FRONTEND_URL: ${FRONTEND_URL:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+    volumes:
+      - vidora_data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7860/api/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: vidora-caddy
+    restart: unless-stopped
+    depends_on:
+      vidora:
+        condition: service_healthy
+    environment:
+      VIDORA_DOMAIN: ${VIDORA_DOMAIN:-:80}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  vidora_data:
+  caddy_data:
+  caddy_config:

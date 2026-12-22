@@ -90,7 +90,33 @@ For separate **PostgreSQL + FastAPI Backend + Nginx Frontend** containers:
 
 ---
 
-## 4. Test the All-in-One Docker Image Locally
+## 4. Option C — 1-Click Render Free Docker Website (From GitHub)
+
+`render.yaml` deploys the all-in-one root `Dockerfile` (`vidora` service with React UI + FastAPI + Icarus Verilog) directly on Render:
+
+1. Open: `https://render.com/deploy?repo=https://github.com/darshan2-crypto/VIDORA`
+2. Sign in with your GitHub account (`darshan2-crypto`), confirm service name (`vidora`), and click **Deploy Blueprint** / **Apply**.
+3. Wait `3–5` minutes for the Docker build; Render opens a public website URL (`https://vidora-<id>.onrender.com`).
+
+---
+
+## 5. Option D — Open-Source Self-Hosted VPS with Caddy Auto-HTTPS
+
+On any Ubuntu/Linux server with Docker and a domain (`vidora.yourdomain.com` pointing to your server IP):
+
+```bash
+git clone https://github.com/darshan2-crypto/VIDORA.git
+cd VIDORA
+export SECRET_KEY=$(openssl rand -hex 32)
+export VIDORA_DOMAIN=vidora.yourdomain.com
+docker compose -f deploy/docker-compose.prod.yml up -d
+```
+
+Caddy (`Apache-2.0`) automatically issues and renews a free Let's Encrypt HTTPS certificate and serves VIDORA cleanly over ports `80`/`443`.
+
+---
+
+## 6. Test the All-in-One Docker Image Locally
 
 Before pushing to any cloud host, test the exact image locally with Docker Desktop:
 

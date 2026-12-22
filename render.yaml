@@ -1,18 +1,11 @@
-# Render Blueprint for VIDORA (FastAPI + Icarus Verilog Backend + PostgreSQL)
-# Pair with Vercel (frontend/ directory + VITE_API_BASE_URL pointing to vidora-api URL)
-# OR deploy everything together via Render.
-
-databases:
-  - name: vidora-db
-    databaseName: vidora
-    user: vidora
-    plan: free
+# Render 1-Click All-in-One Blueprint for VIDORA (Public Website + FastAPI + Icarus Verilog)
+# Connect repository https://github.com/darshan2-crypto/VIDORA on Render -> New Blueprint Instance.
 
 services:
   - type: web
-    name: vidora-api
+    name: vidora
     runtime: docker
-    dockerfilePath: ./backend/Dockerfile
+    dockerfilePath: ./Dockerfile
     dockerContext: .
     plan: free
     healthCheckPath: /api/health
@@ -23,25 +16,21 @@ services:
         generateValue: true
       - key: ALLOW_LOCAL_DEV_MODE
         value: "true"
+      - key: REMOTE_ACCESS_GATE_ENABLED
+        value: "false"
+      - key: SERVE_FRONTEND_DIST
+        value: "true"
+      - key: FRONTEND_DIST_DIR
+        value: /app/frontend-dist
       - key: SIMULATOR_MODE
         value: native
       - key: IVERILOG_PATH
         value: iverilog
       - key: VVP_PATH
         value: vvp
-      - key: LOCAL_STORAGE_DIR
-        value: /app/storage
-      - key: FRONTEND_URL
-        sync: false
-      - key: CORS_ORIGINS
-        sync: false
-      - key: DATABASE_URL
-        fromDatabase:
-          name: vidora-db
-          property: connectionString
-      - key: OPENAI_API_KEY
-        sync: false
       - key: GEMINI_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
         sync: false
       - key: DEEPSEEK_API_KEY
         sync: false

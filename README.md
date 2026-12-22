@@ -126,13 +126,18 @@ To build the optional isolated Docker simulation worker image:
 docker compose --profile worker-image build sim-worker
 ```
 
-### Option 3: All-in-One Open-Source Container (`Dockerfile`)
-Deploy the entire frontend + FastAPI backend + Icarus Verilog stack in a single port-`7860` container (ready for Hugging Face Spaces, Coolify, Dokploy, Render, or standalone Docker):
+### Option 3: All-in-One Open-Source Container (`Dockerfile` / Public Cloud)
+Deploy the entire frontend + FastAPI backend + Icarus Verilog stack in a single port-`7860` container (ready for **Hugging Face Spaces**, **Render Blueprint**, **Coolify**, **Dokploy**, **Caddy Auto-HTTPS**, or standalone Docker):
+```bash
+docker run -d -p 7860:7860 -v vidora_data:/app/data ghcr.io/darshan2-crypto/vidora:latest
+```
+Or build directly from source:
 ```bash
 docker build -t vidora-allinone .
 docker run --rm -p 7860:7860 vidora-allinone
 ```
-See [Open-Source Hosting Guide](docs/opensource_hosting.md).
+- **1-Click Render Blueprint**: Open `https://render.com/deploy?repo=https://github.com/darshan2-crypto/VIDORA` ([render.yaml](render.yaml))
+- **Self-Hosted Auto-HTTPS (Open-Source Caddy)**: See `deploy/docker-compose.prod.yml` and [Open-Source Hosting Guide](docs/opensource_hosting.md).
 
 ### Option 4: Private Team Access via Tailscale VPN (Windows Host)
 ```bat
