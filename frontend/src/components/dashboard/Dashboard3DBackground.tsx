@@ -1,87 +1,35 @@
 import React, { useEffect, useRef } from 'react';
+import {
+  drawBondLeads3D,
+  drawReticleGrid3D,
+  drawSortedPrisms3D,
+  drawTracePulses3D,
+  drawWaferRings3D,
+  type SiliconPrismSpec,
+  type Vec3,
+} from '@/components/common/silicon3d';
 
-interface Vec3 {
-  x: number;
-  y: number;
-  z: number;
-}
-
-interface FloatingDie {
-  x: number;
-  y: number;
-  z: number;
-  size: number;
-  phase: number;
-  accent: 'cyan' | 'emerald' | 'amber';
-}
-
-const CUBE_VERTS: Vec3[] = [
-  { x: -1, y: -0.45, z: -1 },
-  { x: 1, y: -0.45, z: -1 },
-  { x: 1, y: 0.45, z: -1 },
-  { x: -1, y: 0.45, z: -1 },
-  { x: -1, y: -0.45, z: 1 },
-  { x: 1, y: -0.45, z: 1 },
-  { x: 1, y: 0.45, z: 1 },
-  { x: -1, y: 0.45, z: 1 },
+const DASHBOARD_CHIPLETS: SiliconPrismSpec[] = [
+  // Primary 3D silicon chiplet cluster visible around the upper-right / margin plane
+  { x: 320, y: -40, z: -20, w: 220, h: 18, d: 220, phase: 0.2, accent: 'cyan' },
+  { x: 320, y: -62, z: -20, w: 165, h: 12, d: 165, phase: 0.4, accent: 'emerald' },
+  { x: 282, y: -82, z: -56, w: 62, h: 16, d: 62, phase: 0.9, accent: 'cyan' },
+  { x: 358, y: -80, z: -56, w: 62, h: 15, d: 62, phase: 1.7, accent: 'emerald' },
+  { x: 282, y: -79, z: 18, w: 62, h: 14, d: 62, phase: 2.4, accent: 'amber' },
+  { x: 358, y: -84, z: 18, w: 62, h: 20, d: 62, phase: 3.1, accent: 'cyan' },
+  // Secondary peripheral silicon dies framing left and bottom edges
+  { x: -370, y: -120, z: 90, w: 86, h: 24, d: 86, phase: 1.2, accent: 'cyan' },
+  { x: -310, y: 125, z: 210, w: 74, h: 20, d: 74, phase: 2.6, accent: 'emerald' },
+  { x: 430, y: 140, z: 220, w: 70, h: 18, d: 70, phase: 4.1, accent: 'amber' },
+  { x: -450, y: 20, z: -150, w: 68, h: 22, d: 68, phase: 5.0, accent: 'emerald' },
 ];
 
-const CUBE_EDGES: Array<[number, number]> = [
-  [0, 1],
-  [1, 2],
-  [2, 3],
-  [3, 0],
-  [4, 5],
-  [5, 6],
-  [6, 7],
-  [7, 4],
-  [0, 4],
-  [1, 5],
-  [2, 6],
-  [3, 7],
+const DASHBOARD_TRACES: Array<[Vec3, Vec3, string]> = [
+  [{ x: -370, y: -120, z: 90 }, { x: 282, y: -82, z: -56 }, 'rgba(34, 211, 238, 0.85)'],
+  [{ x: -310, y: 125, z: 210 }, { x: 282, y: -79, z: 18 }, 'rgba(52, 211, 153, 0.85)'],
+  [{ x: 282, y: -82, z: -56 }, { x: 358, y: -84, z: 18 }, 'rgba(251, 191, 36, 0.85)'],
+  [{ x: 358, y: -80, z: -56 }, { x: 430, y: 140, z: 220 }, 'rgba(34, 211, 238, 0.85)'],
 ];
-
-const DIES: FloatingDie[] = [
-  { x: -340, y: -90, z: 160, size: 54, phase: 0.3, accent: 'cyan' },
-  { x: 320, y: -120, z: 220, size: 64, phase: 1.7, accent: 'emerald' },
-  { x: -190, y: 120, z: 320, size: 42, phase: 2.9, accent: 'cyan' },
-  { x: 240, y: 95, z: 380, size: 48, phase: 4.1, accent: 'amber' },
-  { x: 10, y: -175, z: 420, size: 58, phase: 5.2, accent: 'cyan' },
-];
-
-function projectPoint(
-  p: Vec3,
-  yaw: number,
-  pitch: number,
-  cx: number,
-  cy: number,
-  fov = 720
-): { sx: number; sy: number; depth: number; scale: number } | null {
-  const cosY = Math.cos(yaw);
-  const sinY = Math.sin(yaw);
-  const x1 = p.x * cosY - p.z * sinY;
-  const z1 = p.x * sinY + p.z * cosY;
-
-  const cosP = Math.cos(pitch);
-  const sinP = Math.sin(pitch);
-  const y2 = p.y * cosP - z1 * sinP;
-  const z2 = p.y * sinP + z1 * cosP + 640;
-
-  if (z2 <= 40) return null;
-  const scale = fov / z2;
-  return {
-    sx: cx + x1 * scale,
-    sy: cy + y2 * scale,
-    depth: z2,
-    scale,
-  };
-}
-
-function accentColor(kind: FloatingDie['accent'], alpha: number): string {
-  if (kind === 'emerald') return `rgba(52, 211, 153, ${alpha})`;
-  if (kind === 'amber') return `rgba(251, 191, 36, ${alpha})`;
-  return `rgba(34, 211, 238, ${alpha})`;
-}
 
 export const Dashboard3DBackground: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -107,10 +55,9 @@ export const Dashboard3DBackground: React.FC = () => {
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
     const resize = () => {
-      const parent = canvas.parentElement;
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      width = parent ? parent.clientWidth : window.innerWidth;
-      height = parent ? Math.max(parent.clientHeight, window.innerHeight - 64) : window.innerHeight;
+      width = window.innerWidth || 1280;
+      height = window.innerHeight || 800;
       canvas.width = Math.max(1, Math.floor(width * dpr));
       canvas.height = Math.max(1, Math.floor(height * dpr));
       ctx!.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -118,134 +65,62 @@ export const Dashboard3DBackground: React.FC = () => {
 
     const onMouseMove = (ev: MouseEvent) => {
       if (width <= 0 || height <= 0) return;
-      pointer.targetX = ((ev.clientX / window.innerWidth) - 0.5) * 0.28;
-      pointer.targetY = ((ev.clientY / window.innerHeight) - 0.5) * 0.18;
+      pointer.targetX = (ev.clientX / width - 0.5) * 0.3;
+      pointer.targetY = (ev.clientY / height - 0.5) * 0.2;
     };
 
     const drawFrame = (timeMs: number) => {
       if (!ctx || width <= 0 || height <= 0) return;
       const t = reduceMotion ? 0 : timeMs * 0.001;
 
-      pointer.x += (pointer.targetX - pointer.x) * 0.05;
-      pointer.y += (pointer.targetY - pointer.y) * 0.05;
+      pointer.x += (pointer.targetX - pointer.x) * 0.055;
+      pointer.y += (pointer.targetY - pointer.y) * 0.055;
 
-      const yaw = Math.sin(t * 0.22) * 0.2 + pointer.x;
-      const pitch = 0.42 + Math.cos(t * 0.18) * 0.05 + pointer.y;
-      const cx = width * 0.54;
-      const cy = height * 0.48;
+      const yaw = 0.36 + Math.sin(t * 0.2) * 0.16 + pointer.x;
+      const pitch = 0.44 + Math.cos(t * 0.16) * 0.05 + pointer.y;
+      const cx = width * 0.52;
+      const cy = height * 0.52;
+      const fov = Math.max(660, Math.min(width, height) * 1.08);
+      const camDist = 680;
 
       ctx.clearRect(0, 0, width, height);
 
-      // Ambient silicon glow
-      const radialCyan = ctx.createRadialGradient(width * 0.22, height * 0.15, 20, width * 0.22, height * 0.15, width * 0.55);
-      radialCyan.addColorStop(0, 'rgba(6, 182, 212, 0.13)');
+      const radialCyan = ctx.createRadialGradient(
+        width * 0.78,
+        height * 0.22,
+        20,
+        width * 0.78,
+        height * 0.22,
+        width * 0.55,
+      );
+      radialCyan.addColorStop(0, 'rgba(6, 182, 212, 0.18)');
       radialCyan.addColorStop(1, 'rgba(6, 182, 212, 0)');
       ctx.fillStyle = radialCyan;
       ctx.fillRect(0, 0, width, height);
 
-      const radialEmerald = ctx.createRadialGradient(width * 0.82, height * 0.72, 20, width * 0.82, height * 0.72, width * 0.5);
-      radialEmerald.addColorStop(0, 'rgba(16, 185, 129, 0.11)');
+      const radialEmerald = ctx.createRadialGradient(
+        width * 0.16,
+        height * 0.74,
+        20,
+        width * 0.16,
+        height * 0.74,
+        width * 0.5,
+      );
+      radialEmerald.addColorStop(0, 'rgba(16, 185, 129, 0.14)');
       radialEmerald.addColorStop(1, 'rgba(16, 185, 129, 0)');
       ctx.fillStyle = radialEmerald;
       ctx.fillRect(0, 0, width, height);
 
-      // 3D Silicon wafer perspective grid plane (y = +195)
-      const gridStep = 110;
-      const gridCount = 6;
-      const planeY = 185;
-      ctx.lineWidth = 1;
-
-      for (let i = -gridCount; i <= gridCount; i++) {
-        const pStart = projectPoint({ x: i * gridStep, y: planeY, z: -gridCount * gridStep }, yaw, pitch, cx, cy);
-        const pEnd = projectPoint({ x: i * gridStep, y: planeY, z: gridCount * gridStep }, yaw, pitch, cx, cy);
-        if (pStart && pEnd) {
-          ctx.strokeStyle = i === 0 ? 'rgba(34, 211, 238, 0.22)' : 'rgba(56, 189, 248, 0.08)';
-          ctx.beginPath();
-          ctx.moveTo(pStart.sx, pStart.sy);
-          ctx.lineTo(pEnd.sx, pEnd.sy);
-          ctx.stroke();
-        }
-
-        const rStart = projectPoint({ x: -gridCount * gridStep, y: planeY, z: i * gridStep }, yaw, pitch, cx, cy);
-        const rEnd = projectPoint({ x: gridCount * gridStep, y: planeY, z: i * gridStep }, yaw, pitch, cx, cy);
-        if (rStart && rEnd) {
-          ctx.strokeStyle = i === 0 ? 'rgba(52, 211, 153, 0.18)' : 'rgba(56, 189, 248, 0.08)';
-          ctx.beginPath();
-          ctx.moveTo(rStart.sx, rStart.sy);
-          ctx.lineTo(rEnd.sx, rEnd.sy);
-          ctx.stroke();
-        }
-      }
-
-      // Animated pulse packets traveling across 3D trace axes
-      for (let k = -2; k <= 2; k++) {
-        const pulseZ = (((t * 170 + (k + 3) * 190) % 1200) - 600);
-        const pulseP = projectPoint({ x: k * gridStep, y: planeY, z: pulseZ }, yaw, pitch, cx, cy);
-        if (pulseP) {
-          ctx.fillStyle = k % 2 === 0 ? 'rgba(34, 211, 238, 0.55)' : 'rgba(52, 211, 153, 0.5)';
-          ctx.beginPath();
-          ctx.arc(pulseP.sx, pulseP.sy, Math.max(1.5, 2.8 * pulseP.scale), 0, Math.PI * 2);
-          ctx.fill();
-        }
-      }
-
-      // Floating 3D IC / FPGA logic dies
-      for (const die of DIES) {
-        const bobY = die.y + Math.sin(t * 1.15 + die.phase) * 14;
-        const spin = t * 0.42 + die.phase;
-        const cosS = Math.cos(spin);
-        const sinS = Math.sin(spin);
-
-        const projectedVerts = CUBE_VERTS.map((v) => {
-          const lx = v.x * die.size;
-          const ly = v.y * die.size;
-          const lz = v.z * die.size;
-          const rx = lx * cosS - lz * sinS;
-          const rz = lx * sinS + lz * cosS;
-          return projectPoint(
-            { x: die.x + rx, y: bobY + ly, z: die.z + rz - 180 },
-            yaw,
-            pitch,
-            cx,
-            cy
-          );
-        });
-
-        // Translucent top silicon face
-        if (projectedVerts[0] && projectedVerts[1] && projectedVerts[5] && projectedVerts[4]) {
-          ctx.fillStyle = accentColor(die.accent, 0.06);
-          ctx.beginPath();
-          ctx.moveTo(projectedVerts[0]!.sx, projectedVerts[0]!.sy);
-          ctx.lineTo(projectedVerts[1]!.sx, projectedVerts[1]!.sy);
-          ctx.lineTo(projectedVerts[5]!.sx, projectedVerts[5]!.sy);
-          ctx.lineTo(projectedVerts[4]!.sx, projectedVerts[4]!.sy);
-          ctx.closePath();
-          ctx.fill();
-        }
-
-        // Package wireframe edges + via pins
-        ctx.strokeStyle = accentColor(die.accent, 0.28);
-        ctx.lineWidth = 1.15;
-        ctx.beginPath();
-        for (const [a, b] of CUBE_EDGES) {
-          const pa = projectedVerts[a];
-          const pb = projectedVerts[b];
-          if (!pa || !pb) continue;
-          ctx.moveTo(pa.sx, pa.sy);
-          ctx.lineTo(pb.sx, pb.sy);
-        }
-        ctx.stroke();
-
-        // Corner via nodes
-        ctx.fillStyle = accentColor(die.accent, 0.55);
-        for (let i = 0; i < 4; i++) {
-          const pv = projectedVerts[i];
-          if (!pv) continue;
-          ctx.beginPath();
-          ctx.arc(pv.sx, pv.sy, Math.max(1.2, 2.1 * pv.scale), 0, Math.PI * 2);
-          ctx.fill();
-        }
-      }
+      drawWaferRings3D(ctx, { x: 320, y: 24, z: -20 }, [380, 280, 185], yaw, pitch, cx, cy, fov, camDist, t);
+      drawReticleGrid3D(ctx, 175, 108, 6, yaw, pitch, cx, cy, fov, camDist);
+      drawBondLeads3D(ctx, { x: 320, y: -36, z: -20 }, 110, 142, 4, 22, yaw, pitch, cx, cy, fov, camDist);
+      drawSortedPrisms3D(ctx, DASHBOARD_CHIPLETS, yaw, pitch, cx, cy, fov, camDist, t, {
+        fillAlpha: 0.095,
+        edgeAlpha: 0.44,
+        edgeWidth: 1.25,
+        bobAmplitude: 4.5,
+      });
+      drawTracePulses3D(ctx, DASHBOARD_TRACES, yaw, pitch, cx, cy, fov, camDist, t);
 
       if (!reduceMotion) {
         rafId = window.requestAnimationFrame(drawFrame);
@@ -272,10 +147,10 @@ export const Dashboard3DBackground: React.FC = () => {
     <div
       data-testid="dashboard-3d-background"
       aria-hidden="true"
-      className="pointer-events-none select-none fixed inset-0 z-0 overflow-hidden bg-gradient-to-b from-[#070b14] via-[#0b1120] to-[#080d18]"
+      className="pointer-events-none select-none fixed inset-0 z-0 overflow-hidden bg-gradient-to-b from-[#050912] via-[#0a1222] to-[#060a14]"
     >
-      <canvas ref={canvasRef} className="w-full h-full block opacity-90" />
-      <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top,transparent_30%,#070b14_92%)]" />
+      <canvas ref={canvasRef} className="w-full h-full block opacity-95" />
+      <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_center,transparent_38%,#050912_96%)]" />
     </div>
   );
 };

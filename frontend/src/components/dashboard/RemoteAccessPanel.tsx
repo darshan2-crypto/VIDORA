@@ -162,7 +162,7 @@ export const RemoteAccessPanel: React.FC = () => {
   return (
     <section
       data-testid="owner-remote-access-panel"
-      className="p-5 rounded-lg border border-cyan-500/30 bg-[#111827]/85 backdrop-blur-md space-y-4"
+      className="p-5 rounded-lg border border-cyan-500/30 bg-[#0e1526]/75 backdrop-blur-md shadow-xl shadow-black/30 space-y-4"
     >
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div className="flex items-start gap-2.5">

@@ -1,7 +1,8 @@
 import React from 'react';
 import { describe, expect, it, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
+import { DashboardPage } from '@/pages/DashboardPage';
 import { LandingPage } from '@/pages/LandingPage';
 import { WaveformViewer } from '@/components/waveform/WaveformViewer';
 import { parseVcdClient } from '@/engines/waveform/vcdParser';
@@ -39,6 +40,33 @@ vi.mock('@/services/api', () => ({
     }),
     createProject: vi.fn(),
     listProjects: vi.fn().mockResolvedValue({ projects: [] }),
+    dashboard: vi.fn().mockResolvedValue({
+      user: {
+        id: 'u1',
+        email: 'local@verilogtutor.dev',
+        username: 'local_engineer',
+        isLocalDev: true,
+        createdAt: '2026-12-19T00:00:00Z',
+        profile: { displayName: 'Local Engineer', bio: '', institution: '', skillLevel: 'intermediate' },
+        settings: {
+          theme: 'verilogtutor-dark',
+          editorFontSize: 14,
+          autosaveEnabled: true,
+          autosaveIntervalMs: 2000,
+          tabSize: 2,
+          verilogStandard: '2005',
+          showMinimap: false,
+          panelLayoutJson: '{}',
+        },
+      },
+      recentProjects: [],
+      recentSimulations: [],
+      learningProgress: { completedLessons: 2, totalLessons: 16 },
+      challengeProgress: { passedChallenges: 1, totalChallenges: 12 },
+      challengesPreview: [],
+      recentActivity: [],
+    }),
+    getAccessStatus: vi.fn().mockResolvedValue(null),
   },
   getStoredToken: () => null,
   setStoredToken: () => {},
@@ -90,5 +118,20 @@ b1111 "
     expect(await screen.findByText(/Generated Verilog RTL/i)).toBeInTheDocument();
     expect(await screen.findByText(/module fsm_101/i)).toBeInTheDocument();
     expect(await screen.findByText(/Local Engineer/i)).toBeInTheDocument();
+  });
+
+  it('renders DashboardPage with full-page 3D background and interactive 3D SoC package viewer', async () => {
+    render(
+      <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+        <DashboardPage />
+      </MemoryRouter>,
+    );
+    expect(screen.getByTestId('dashboard-3d-background')).toBeInTheDocument();
+    expect(screen.getByTestId('dashboard-3d-chip-stage')).toBeInTheDocument();
+    expect(screen.getByText(/Interactive 3D SoC Package/i)).toBeInTheDocument();
+    const explodeBtn = screen.getByRole('button', { name: /Explode 3D/i });
+    fireEvent.click(explodeBtn);
+    expect(screen.getByRole('button', { name: /Compact Stack/i })).toBeInTheDocument();
+    expect(await screen.findByText(/Welcome back, Local Engineer/i)).toBeInTheDocument();
   });
 });

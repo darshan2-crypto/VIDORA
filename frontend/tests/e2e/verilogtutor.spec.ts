@@ -299,12 +299,19 @@ test.describe('VIDORA Full-Stack End-to-End Integration', () => {
       consoleErrors.push(err.message);
     });
 
-    // 1. Dashboard 3D Canvas Background + Main Host Owner Remote Access Panel
+    // 1. Dashboard 3D Silicon Background + Interactive 3D SoC Stage + Main Host Owner Remote Access Panel
     await page.goto('/dashboard');
     const bgCanvas = page.locator('[data-testid="dashboard-3d-background"] canvas');
     await expect(bgCanvas).toBeVisible();
     const box = await bgCanvas.boundingBox();
     expect(box && box.width > 300 && box.height > 200).toBeTruthy();
+
+    const chipStageCanvas = page.locator('[data-testid="dashboard-3d-chip-stage"] canvas');
+    await expect(chipStageCanvas).toBeVisible();
+    const chipBox = await chipStageCanvas.boundingBox();
+    expect(chipBox && chipBox.width >= 200 && chipBox.height >= 140).toBeTruthy();
+    await page.getByRole('button', { name: /Explode 3D/i }).click();
+    await expect(page.getByRole('button', { name: /Compact Stack/i })).toBeVisible();
 
     await expect(page.getByTestId('owner-remote-access-panel')).toBeVisible();
     await expect(page.getByText('MAIN HOST OWNER')).toBeVisible();
