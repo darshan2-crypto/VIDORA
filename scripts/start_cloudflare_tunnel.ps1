@@ -70,8 +70,9 @@ switch ($Provider) {
     "pinggy" { if ($sshExe) { $modeOrder = @("pinggy") } }
     "localhostrun" { if ($sshExe) { $modeOrder = @("localhostrun") } }
     default {
+        if ($sshExe) { $modeOrder += "localhostrun" }
         if ($cfExe) { $modeOrder += "cloudflare" }
-        if ($sshExe) { $modeOrder += @("pinggy", "localhostrun") }
+        if ($sshExe) { $modeOrder += "pinggy" }
     }
 }
 $modeIdx = 0
@@ -131,6 +132,12 @@ try {
                         }
                     }
                 }
+                if (-not $captured -and ((Get-Date) - $startedAt).TotalSeconds -ge 20) {
+                    Write-Host "[Tunnel] Pinggy handshake timed out; switching provider..." -ForegroundColor Yellow
+                    $modeIdx++
+                    $needsRestart = $true
+                    break
+                }
                 Start-Sleep -Milliseconds 500
             }
             if (-not $captured -and $modeOrder.Count -gt 1) { $modeIdx++ }
@@ -170,6 +177,12 @@ try {
                         }
                     }
                 }
+                if (-not $captured -and ((Get-Date) - $startedAt).TotalSeconds -ge 20) {
+                    Write-Host "[Tunnel] localhost.run handshake timed out; switching provider..." -ForegroundColor Yellow
+                    $modeIdx++
+                    $needsRestart = $true
+                    break
+                }
                 Start-Sleep -Milliseconds 500
             }
             if (-not $captured -and $modeOrder.Count -gt 1) { $modeIdx++ }
@@ -194,10 +207,30 @@ try {
                     $rawLog = Get-Content $tunnelLog -Raw -ErrorAction SilentlyContinue
                     if ($rawLog) {
                         if (-not $captured -and $rawLog -match "(https://[a-zA-Z0-9-]+\.trycloudflare\.com)") {
-                            $pubUrl = $Matches[1]
-                            Set-Content -Path $pubUrlFile -Value $pubUrl -Encoding ascii -NoNewline
-                            $captured = $true
-                            Write-Host "PUBLIC HTTPS URL: $pubUrl" -ForegroundColor Green
+                            $candidateUrl = $Matches[1]
+                            $reachable = $false
+                            for ($probe = 0; $probe -lt 4; $probe++) {
+                                try {
+                                    $resp = Invoke-WebRequest -Uri "$candidateUrl/api/health" -UseBasicParsing -TimeoutSec 4
+                                    if ($resp.StatusCode -eq 200) {
+                                        $reachable = $true
+                                        break
+                                    }
+                                } catch {
+                                    Start-Sleep -Seconds 2
+                                }
+                            }
+                            if ($reachable) {
+                                $pubUrl = $candidateUrl
+                                Set-Content -Path $pubUrlFile -Value $pubUrl -Encoding ascii -NoNewline
+                                $captured = $true
+                                Write-Host "PUBLIC HTTPS URL: $pubUrl" -ForegroundColor Green
+                            } elseif ($modeOrder.Count -gt 1) {
+                                Write-Host "[Tunnel] Cloudflare URL failed DNS/health probe ($candidateUrl); switching provider..." -ForegroundColor Yellow
+                                $modeIdx++
+                                $needsRestart = $true
+                                break
+                            }
                         }
                         if ($modeOrder.Count -gt 1 -and ($rawLog -match "failed to request quick Tunnel" -or $rawLog -match "wsarecv: An existing connection was forcibly closed")) {
                             Write-Host "[Tunnel] Cloudflare blocked on this network; switching to Pinggy (port 443)..." -ForegroundColor Yellow
