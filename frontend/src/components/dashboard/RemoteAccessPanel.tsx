@@ -283,7 +283,7 @@ export const RemoteAccessPanel: React.FC = () => {
           )}
           {status.lanUrls && status.lanUrls.length > 0 && (
             <div className="text-[10px] text-slate-500 font-mono truncate">
-              Same-Wi-Fi fallback: {status.lanUrls[0]} (if firewall allows port 5174)
+              LAN fallback (HTTP &ldquo;Not secure&rdquo;): {status.lanUrls[0]} &mdash; use https:// share link above for HTTPS padlock
             </div>
           )}
         </div>

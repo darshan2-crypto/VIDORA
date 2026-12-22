@@ -3,6 +3,18 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <script>
+      if (
+        window.location.protocol === 'http:' &&
+        /\.(pinggy\.net|pinggy-free\.link|pinggy\.link|pinggy\.io|trycloudflare\.com|lhr\.life|localhost\.run)$/i.test(
+          window.location.hostname,
+        )
+      ) {
+        window.location.replace(
+          'https://' + window.location.host + window.location.pathname + window.location.search + window.location.hash,
+        );
+      }
+    </script>
     <meta name="title" content="VIDORA — Learn. Code. Design. Simulate. Visualize. Debug." />
     <meta name="description" content="VIDORA is a unified browser-based VLSI engineering IDE, RTL simulator, digital circuit designer, waveform viewer, and learning platform." />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
