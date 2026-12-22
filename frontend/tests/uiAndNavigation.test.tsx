@@ -1,6 +1,6 @@
 import React from 'react';
 import { describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { DashboardPage } from '@/pages/DashboardPage';
 import { LandingPage } from '@/pages/LandingPage';
@@ -120,18 +120,14 @@ b1111 "
     expect(await screen.findByText(/Local Engineer/i)).toBeInTheDocument();
   });
 
-  it('renders DashboardPage with full-page 3D background and interactive 3D SoC package viewer', async () => {
+  it('renders DashboardPage with full-page 3D silicon background and no boxed 3D stage', async () => {
     render(
       <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
         <DashboardPage />
       </MemoryRouter>,
     );
     expect(screen.getByTestId('dashboard-3d-background')).toBeInTheDocument();
-    expect(screen.getByTestId('dashboard-3d-chip-stage')).toBeInTheDocument();
-    expect(screen.getByText(/Interactive 3D SoC Package/i)).toBeInTheDocument();
-    const explodeBtn = screen.getByRole('button', { name: /Explode 3D/i });
-    fireEvent.click(explodeBtn);
-    expect(screen.getByRole('button', { name: /Compact Stack/i })).toBeInTheDocument();
+    expect(screen.queryByTestId('dashboard-3d-chip-stage')).not.toBeInTheDocument();
     expect(await screen.findByText(/Welcome back, Local Engineer/i)).toBeInTheDocument();
   });
 });

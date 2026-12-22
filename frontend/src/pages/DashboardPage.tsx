@@ -13,7 +13,6 @@ import {
 } from 'lucide-react';
 import { AppShell } from '@/layouts/AppShell';
 import { Dashboard3DBackground } from '@/components/dashboard/Dashboard3DBackground';
-import { DashboardSilicon3DStage } from '@/components/dashboard/DashboardSilicon3DStage';
 import { RemoteAccessPanel } from '@/components/dashboard/RemoteAccessPanel';
 import { Tilt3DCard } from '@/components/landing/Tilt3DCard';
 import { api } from '@/services/api';
@@ -66,45 +65,39 @@ export const DashboardPage: React.FC = () => {
       <div className="relative min-h-[calc(100vh-3rem)] overflow-x-hidden">
         <Dashboard3DBackground />
         <div className="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
-        {/* Welcome Hero + Interactive 3D SoC Stage */}
-        <div className="grid lg:grid-cols-12 gap-5 items-center border-b border-[#263042]/80 pb-6">
-          <div className="lg:col-span-7 space-y-3">
-            <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-[#0b1324]/80 backdrop-blur-sm border border-cyan-500/30 text-[11px] font-mono text-cyan-300">
+        {/* Welcome Bar over Full-Page 3D Silicon Background */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-[#263042]/80 pb-5">
+          <div>
+            <div className="inline-flex items-center gap-2 px-2.5 py-0.5 mb-2 rounded-full bg-[#0b1324]/80 backdrop-blur-sm border border-cyan-500/30 text-[11px] font-mono text-cyan-300">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
               3D Silicon Wafer Workspace
             </div>
-            <div>
-              <h1 className="text-2xl sm:text-3xl font-bold text-slate-100">
-                Welcome back{data?.user ? `, ${data.user.profile.displayName || data.user.username}` : ''}
-              </h1>
-              <p className="text-xs sm:text-sm text-slate-400 mt-1">
-                Manage your RTL designs, visual logic schematics, simulations, and verification curriculum.
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2 pt-1">
-              <button
-                type="button"
-                disabled={creating}
-                onClick={() => handleQuickCreate('rtl')}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded bg-cyan-500 text-slate-950 text-xs font-semibold hover:bg-cyan-400 disabled:opacity-60 shadow-lg shadow-cyan-500/20"
-              >
-                <FolderPlus className="w-4 h-4" />
-                New RTL Project
-              </button>
-              <button
-                type="button"
-                disabled={creating}
-                onClick={() => handleQuickCreate('circuit')}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded bg-[#161b22]/85 backdrop-blur-sm border border-[#263042] text-slate-200 text-xs font-medium hover:border-cyan-500/40"
-              >
-                <Cpu className="w-4 h-4 text-amber-300" />
-                New Circuit Project
-              </button>
-            </div>
+            <h1 className="text-2xl font-bold text-slate-100">
+              Welcome back{data?.user ? `, ${data.user.profile.displayName || data.user.username}` : ''}
+            </h1>
+            <p className="text-xs text-slate-400 mt-1">
+              Manage your RTL designs, visual logic schematics, simulations, and verification curriculum.
+            </p>
           </div>
-
-          <div className="lg:col-span-5">
-            <DashboardSilicon3DStage data={data} />
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={creating}
+              onClick={() => handleQuickCreate('rtl')}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded bg-cyan-500 text-slate-950 text-xs font-semibold hover:bg-cyan-400 disabled:opacity-60 shadow-lg shadow-cyan-500/20"
+            >
+              <FolderPlus className="w-4 h-4" />
+              New RTL Project
+            </button>
+            <button
+              type="button"
+              disabled={creating}
+              onClick={() => handleQuickCreate('circuit')}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded bg-[#161b22]/85 backdrop-blur-sm border border-[#263042] text-slate-200 text-xs font-medium hover:border-cyan-500/40"
+            >
+              <Cpu className="w-4 h-4 text-amber-300" />
+              New Circuit Project
+            </button>
           </div>
         </div>
 
