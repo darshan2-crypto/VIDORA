@@ -276,6 +276,11 @@ export const RemoteAccessPanel: React.FC = () => {
                 : 'Click "New Link" above or run start-vidora-public.bat to generate an encrypted public HTTPS share link.'}
             </p>
           )}
+          {status.publicUrl && status.publicUrl.includes('pinggy') && (
+            <div className="text-[10px] text-amber-300/90">
+              First visit shows Pinggy&apos;s one-time notice screen &mdash; click &ldquo;Enter site&rdquo; once to open VIDORA.
+            </div>
+          )}
           {status.lanUrls && status.lanUrls.length > 0 && (
             <div className="text-[10px] text-slate-500 font-mono truncate">
               Same-Wi-Fi fallback: {status.lanUrls[0]} (if firewall allows port 5174)

@@ -70,9 +70,8 @@ switch ($Provider) {
     "pinggy" { if ($sshExe) { $modeOrder = @("pinggy") } }
     "localhostrun" { if ($sshExe) { $modeOrder = @("localhostrun") } }
     default {
-        if ($sshExe) { $modeOrder += "localhostrun" }
         if ($cfExe) { $modeOrder += "cloudflare" }
-        if ($sshExe) { $modeOrder += "pinggy" }
+        if ($sshExe) { $modeOrder += @("pinggy", "localhostrun") }
     }
 }
 $modeIdx = 0
@@ -160,19 +159,39 @@ try {
                     break
                 }
                 if (Test-Path $sshOutLog) {
-                    $rawSsh = Get-Content $sshOutLog -Raw -ErrorAction SilentlyContinue
-                    if ($rawSsh) {
-                        $urlMatches = [regex]::Matches($rawSsh, "https://[a-zA-Z0-9.-]+\.(?:lhr\.life|localhost\.run)")
-                        foreach ($m in $urlMatches) {
-                            if ($m.Value -ne "https://admin.localhost.run") {
-                                $latestUrl = $m.Value
-                                $curRaw = if (Test-Path $pubUrlFile) { Get-Content $pubUrlFile -Raw -ErrorAction SilentlyContinue } else { "" }
-                                $curSaved = if ($curRaw) { $curRaw.Trim() } else { "" }
-                                if ($latestUrl -ne $curSaved) {
-                                    Set-Content -Path $pubUrlFile -Value $latestUrl -Encoding ascii -NoNewline
-                                    $captured = $true
-                                    Write-Host "PUBLIC HTTPS URL: $latestUrl" -ForegroundColor Green
+                    $sshLines = Get-Content $sshOutLog -ErrorAction SilentlyContinue
+                    if ($sshLines) {
+                        $activeLhr = $null
+                        foreach ($line in $sshLines) {
+                            $trimLine = $line.Trim()
+                            if (-not $trimLine) { continue }
+                            if ($trimLine.StartsWith("{")) {
+                                try {
+                                    $evt = $trimLine | ConvertFrom-Json -ErrorAction SilentlyContinue
+                                    if ($evt.type -eq "run.localhost.tunnel.registered" -and $evt.data.address) {
+                                        $activeLhr = "https://" + $evt.data.address
+                                    } elseif ($evt.type -eq "run.localhost.tunnel.removed" -and $evt.data.address) {
+                                        $remUrl = "https://" + $evt.data.address
+                                        if ($activeLhr -eq $remUrl) { $activeLhr = $null }
+                                    }
+                                    continue
+                                } catch {
+                                    # fall back to regex match below
                                 }
+                            }
+                            if ($trimLine -match "(https://[a-zA-Z0-9.-]+\.(?:lhr\.life|localhost\.run))") {
+                                if ($Matches[1] -ne "https://admin.localhost.run") {
+                                    $activeLhr = $Matches[1]
+                                }
+                            }
+                        }
+                        if ($activeLhr) {
+                            $curRaw = if (Test-Path $pubUrlFile) { Get-Content $pubUrlFile -Raw -ErrorAction SilentlyContinue } else { "" }
+                            $curSaved = if ($curRaw) { $curRaw.Trim() } else { "" }
+                            if ($activeLhr -ne $curSaved) {
+                                Set-Content -Path $pubUrlFile -Value $activeLhr -Encoding ascii -NoNewline
+                                $captured = $true
+                                Write-Host "PUBLIC HTTPS URL: $activeLhr" -ForegroundColor Green
                             }
                         }
                     }
