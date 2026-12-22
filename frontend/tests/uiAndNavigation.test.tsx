@@ -55,8 +55,9 @@ describe('VIDORA UI Components & Pages', () => {
     expect(screen.getByText('Learn. Code. Design. Simulate. Visualize. Debug.')).toBeInTheDocument();
     expect(screen.getAllByText('Open Playground').length).toBeGreaterThan(0);
     expect(screen.getByText('Start Learning')).toBeInTheDocument();
-    expect(screen.getByTestId('dashboard-3d-background')).toBeInTheDocument();
-    expect(screen.getByTestId('landing-3d-chip-stage')).toBeInTheDocument();
+    expect(screen.getByTestId('landing-3d-silicon-background')).toBeInTheDocument();
+    expect(screen.queryByTestId('landing-3d-chip-stage')).not.toBeInTheDocument();
+    expect(screen.queryByText(/counter4\.v \+ dump\.vcd/i)).not.toBeInTheDocument();
   });
 
   it('renders WaveformViewer with signals and radix controls', () => {

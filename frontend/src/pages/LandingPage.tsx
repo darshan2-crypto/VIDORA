@@ -1,10 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import React from 'react';
 import { Link } from 'react-router-dom';
 import {
   Activity,
   ArrowRight,
   BookOpen,
-  Box,
   Code2,
   Cpu,
   GitBranch,
@@ -16,59 +15,13 @@ import {
 } from 'lucide-react';
 import { RemoteAccessGate } from '@/components/common/RemoteAccessGate';
 import { VidoraLogo } from '@/components/common/VidoraLogo';
-import { Dashboard3DBackground } from '@/components/dashboard/Dashboard3DBackground';
-import { SiliconChip3DStage } from '@/components/landing/SiliconChip3DStage';
+import { SemiconductorSilicon3DBackground } from '@/components/landing/SemiconductorSilicon3DBackground';
 import { Tilt3DCard } from '@/components/landing/Tilt3DCard';
-import { WaveformViewer } from '@/components/waveform/WaveformViewer';
-import { parseVcdClient } from '@/engines/waveform/vcdParser';
-
-const DEMO_COUNTER_VCD = `$timescale 1ns $end
-$scope module tb_counter4 $end
-$var wire 1 ! clk $end
-$var reg 1 " rst_n $end
-$var reg 4 # count [3:0] $end
-$upscope $end
-$enddefinitions $end
-#0
-$dumpvars
-0!
-0"
-b0000 #
-$end
-#5
-1!
-#10
-0!
-1"
-#15
-1!
-b0001 #
-#20
-0!
-#25
-1!
-b0010 #
-#30
-0!
-#35
-1!
-b0011 #
-#40
-0!
-#45
-1!
-b0100 #
-#50
-0!
-`;
 
 export const LandingPage: React.FC = () => {
-  const demoWaveform = useMemo(() => parseVcdClient(DEMO_COUNTER_VCD), []);
-  const [heroPreviewTab, setHeroPreviewTab] = useState<'3d' | 'rtl'>('3d');
-
   return (
-    <div className="min-h-screen bg-[#070b14] text-slate-100 flex flex-col relative overflow-x-hidden">
-      <Dashboard3DBackground />
+    <div className="min-h-screen bg-[#050912] text-slate-100 flex flex-col relative overflow-x-hidden">
+      <SemiconductorSilicon3DBackground />
 
       <div className="relative z-10 flex flex-col min-h-screen">
       {/* Public Navigation Bar */}
@@ -106,29 +59,29 @@ export const LandingPage: React.FC = () => {
         </div>
       </header>
 
-      {/* Hero Section */}
-      <section className="border-b border-[#263042]/80">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-12 lg:py-16 grid lg:grid-cols-12 gap-10 items-center">
-          <div className="lg:col-span-6 space-y-6">
-            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#111827]/90 border border-cyan-500/30 text-xs font-mono text-cyan-300 shadow-lg shadow-cyan-950/20">
+      {/* Hero Section over Full-Page 3D Semiconductor Silicon Background */}
+      <section className="border-b border-[#263042]/60 min-h-[72vh] flex items-center">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-20 lg:py-28 w-full">
+          <div className="max-w-2xl space-y-6">
+            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#0b1120]/80 backdrop-blur-sm border border-cyan-500/35 text-xs font-mono text-cyan-300 shadow-lg shadow-cyan-950/20">
               <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-              3D VLSI Silicon Studio + Icarus Verilog 12 + Common VCD Viewer
+              3D Semiconductor Silicon Studio + Icarus Verilog 12 + Common VCD Viewer
             </div>
 
-            <h1 className="text-3xl sm:text-5xl font-bold tracking-tight text-slate-50 leading-tight drop-shadow-[0_4px_24px_rgba(34,211,238,0.2)]">
+            <h1 className="text-4xl sm:text-6xl font-bold tracking-tight text-slate-50 leading-tight drop-shadow-[0_4px_24px_rgba(34,211,238,0.28)]">
               VIDORA
             </h1>
-            <p className="text-base sm:text-lg font-mono text-cyan-300">
+            <p className="text-base sm:text-xl font-mono text-cyan-300">
               Learn. Code. Design. Simulate. Visualize. Debug.
             </p>
-            <p className="text-sm sm:text-base text-slate-300 leading-relaxed max-w-xl">
+            <p className="text-sm sm:text-base text-slate-200 leading-relaxed max-w-xl bg-[#050912]/45 backdrop-blur-sm rounded-lg p-2.5 -mx-2.5">
               One integrated browser-based VLSI workbench combining a Monaco RTL code IDE, isolated Icarus Verilog &amp; VVP execution, an interactive digital circuit designer, an FSM visualizer, a shared VCD waveform viewer, and 16 structured HDL lessons with automated testbench challenges.
             </p>
 
             <div className="flex flex-wrap gap-3 pt-2">
               <Link
                 to="/playground"
-                className="inline-flex items-center gap-2 px-4 py-2.5 rounded bg-cyan-500 text-slate-950 text-sm font-semibold hover:bg-cyan-400 shadow-lg shadow-cyan-500/20"
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded bg-cyan-500 text-slate-950 text-sm font-semibold hover:bg-cyan-400 shadow-lg shadow-cyan-500/25"
               >
                 <Code2 className="w-4 h-4" />
                 Open Playground
@@ -136,88 +89,24 @@ export const LandingPage: React.FC = () => {
               </Link>
               <Link
                 to="/learn"
-                className="inline-flex items-center gap-2 px-4 py-2.5 rounded bg-[#161b22]/90 border border-[#263042] text-slate-100 text-sm font-medium hover:border-cyan-500/50"
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded bg-[#111827]/85 backdrop-blur-sm border border-[#263042] text-slate-100 text-sm font-medium hover:border-cyan-500/50"
               >
                 <BookOpen className="w-4 h-4 text-cyan-300" />
                 Start Learning
               </Link>
               <a
                 href="#features"
-                className="inline-flex items-center gap-2 px-4 py-2.5 rounded border border-[#263042] bg-[#0d1117]/70 text-slate-300 text-sm font-medium hover:text-white"
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded border border-[#263042] bg-[#0b1120]/70 backdrop-blur-sm text-slate-200 text-sm font-medium hover:text-white"
               >
                 Explore Features
               </a>
               <Link
                 to="/dashboard"
-                className="inline-flex items-center gap-2 px-4 py-2.5 rounded border border-[#263042] bg-[#0d1117]/70 text-slate-300 text-sm font-medium hover:border-emerald-500/40 hover:text-emerald-300"
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded border border-[#263042] bg-[#0b1120]/70 backdrop-blur-sm text-slate-200 text-sm font-medium hover:border-emerald-500/40 hover:text-emerald-300"
               >
                 Dashboard
               </Link>
             </div>
-          </div>
-
-          {/* 3D Interactive VLSI Silicon Showcase + Live RTL/VCD Preview */}
-          <div className="lg:col-span-6 space-y-3">
-            <div className="flex items-center justify-between gap-2 text-xs font-mono">
-              <div className="inline-flex rounded-md border border-[#263042] bg-[#111827]/90 p-0.5">
-                <button
-                  type="button"
-                  onClick={() => setHeroPreviewTab('3d')}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1 rounded transition-colors ${
-                    heroPreviewTab === '3d'
-                      ? 'bg-cyan-500 text-slate-950 font-semibold'
-                      : 'text-slate-300 hover:text-white'
-                  }`}
-                >
-                  <Box className="w-3.5 h-3.5" /> 3D Silicon Chip + Live Trace
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setHeroPreviewTab('rtl')}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1 rounded transition-colors ${
-                    heroPreviewTab === 'rtl'
-                      ? 'bg-cyan-500 text-slate-950 font-semibold'
-                      : 'text-slate-300 hover:text-white'
-                  }`}
-                >
-                  <Code2 className="w-3.5 h-3.5" /> Full RTL + VCD Waveform
-                </button>
-              </div>
-              <span className="text-emerald-400 hidden sm:inline">Verilog-2005 / -g2012</span>
-            </div>
-
-            {heroPreviewTab === '3d' ? (
-              <div className="space-y-3">
-                <Tilt3DCard maxTilt={3.5}>
-                  <SiliconChip3DStage />
-                </Tilt3DCard>
-                <div className="rounded-lg border border-[#263042] bg-[#111827]/90 overflow-hidden shadow-xl">
-                  <div className="h-7 px-3 border-b border-[#263042] bg-[#161b22] flex items-center justify-between text-[11px] font-mono">
-                    <span className="text-slate-300">counter4.v + dump.vcd (Real VCD Parser)</span>
-                    <span className="text-cyan-300">clk / rst_n / count[3:0]</span>
-                  </div>
-                  <WaveformViewer waveform={demoWaveform} heightClass="h-40" />
-                </div>
-              </div>
-            ) : (
-              <Tilt3DCard maxTilt={4}>
-                <div className="rounded-lg border border-cyan-500/35 bg-[#111827]/95 overflow-hidden shadow-2xl">
-                  <div className="h-9 px-3 border-b border-[#263042] bg-[#161b22] flex items-center justify-between text-xs font-mono">
-                    <span className="text-slate-300">counter4.v + dump.vcd (Real VCD Parser Preview)</span>
-                    <span className="text-emerald-400">Verilog-2005 / -g2012</span>
-                  </div>
-                  <pre className="p-3.5 text-xs font-mono text-slate-200 bg-[#0d1117] overflow-x-auto border-b border-[#263042] leading-relaxed">
-{`module counter4 (input wire clk, rst_n, en, output reg [3:0] count);
-  always @(posedge clk) begin
-    if (!rst_n)  count <= 4'd0;
-    else if (en) count <= count + 4'd1;
-  end
-endmodule`}
-                  </pre>
-                  <WaveformViewer waveform={demoWaveform} heightClass="h-56" />
-                </div>
-              </Tilt3DCard>
-            )}
           </div>
         </div>
       </section>
