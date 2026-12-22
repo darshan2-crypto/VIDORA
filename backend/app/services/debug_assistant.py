@@ -1545,6 +1545,14 @@ def _apply_deterministic_rtl_fixes(
                 in_proc_blk = False
             continue
         if in_proc_blk:
+            # Insert missing 'end' when another top-level initial/always begins while `begin` is unclosed
+            cur_code = raw_p.split("//", 1)[0].strip()
+            if proc_b_depth > 0 and re.match(r"^(?:always(?:_comb|_ff|_latch)?|initial)\b", cur_code):
+                p_lines[pi] = f"    end\n{raw_p}"
+                proc_b_depth -= 1
+                proc_assign_fixed = True
+                changes.append("Inserted missing 'end' before next procedural always/initial block.")
+                continue
             proc_b_depth += len(re.findall(r"\bbegin\b", pc)) - len(re.findall(r"\bend\b", pc))
             m_ass = re.match(r"^(\s*)assign\s+([a-zA-Z_]\w*(?:\[[^\]]+\])?\s*=.*)$", raw_p)
             if m_ass:
@@ -2000,6 +2008,11 @@ def _apply_deterministic_rtl_fixes(
             if inserted_ec:
                 patched = "".join(ec_lines)
                 changes.append("Inserted missing 'endcase' before end of block.")
+    # 8d. Remove duplicate back-to-back 'endmodule' lines left after typo recovery (`endmodul;` + `endmodule`)
+    dedup_em, dedup_cnt = re.subn(r"(\bendmodule\b[ \t]*\r?\n)\s*\bendmodule\b", r"\1", patched)
+    if dedup_cnt > 0 and dedup_em != patched:
+        patched = dedup_em
+        changes.append("Removed duplicate 'endmodule'.")
     # 8b. Missing endmodule
     if re.search(r"\bmodule\s+\w+", patched) and not re.search(r"\bendmodule\b", patched):
         patched = patched.rstrip() + "\nendmodule\n"

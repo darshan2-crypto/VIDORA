@@ -4,6 +4,7 @@ import { render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { DashboardPage } from '@/pages/DashboardPage';
 import { LandingPage } from '@/pages/LandingPage';
+import { resolveTopModuleForExecution } from '@/stores/useIdeStore';
 import { WaveformViewer } from '@/components/waveform/WaveformViewer';
 import { parseVcdClient } from '@/engines/waveform/vcdParser';
 import { FsmVisualizerPage } from '@/pages/FsmVisualizerPage';
@@ -129,5 +130,17 @@ b1111 "
     expect(screen.getByTestId('dashboard-3d-background')).toBeInTheDocument();
     expect(screen.queryByTestId('dashboard-3d-chip-stage')).not.toBeInTheDocument();
     expect(await screen.findByText(/Welcome back, Local Engineer/i)).toBeInTheDocument();
+  });
+
+  it('resolves the active or matching testbench instead of stale tb_top in multi-file projects', () => {
+    const files = [
+      { id: 'f_dut', path: 'full_adder.v', content: 'module shift_add_multiplier(input [3:0] a, output [7:0] p); assign p = a; endmodule' },
+      { id: 'f_tb', path: 'tb_full_adder.v', content: 'module tb_shift_add_multiplier; reg [3:0] a; wire [7:0] p; shift_add_multiplier dut(.a(a), .p(p)); initial begin #5; $stop; end endmodule' },
+      { id: 'f_old_dut', path: 'design.v', content: 'module basic_logic(input a, output y); assign y = a; endmodule' },
+      { id: 'f_old_tb', path: 'tb_top.v', content: 'module tb_top; reg a; wire y; basic_logic dut(.a(a), .y(y)); initial begin #5; $finish; end endmodule' },
+    ];
+    expect(resolveTopModuleForExecution('tb_top', files, 'f_tb')).toBe('tb_shift_add_multiplier');
+    expect(resolveTopModuleForExecution('tb_top', files, 'f_dut')).toBe('tb_shift_add_multiplier');
+    expect(resolveTopModuleForExecution('tb_top', files, 'f_old_tb')).toBe('tb_top');
   });
 });

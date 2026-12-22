@@ -133,6 +133,80 @@ const makeSimId = () =>
     ? crypto.randomUUID()
     : `sim_${Date.now().toString(16)}_${Math.random().toString(16).slice(2, 14)}`;
 
+export function resolveTopModuleForExecution(
+  activeProjectTopModule: string | undefined,
+  files: Array<{ id: string; path: string; content: string }>,
+  activeFileId: string | null,
+): string {
+  const cur = (activeProjectTopModule || '').trim();
+  const mods: Array<{
+    name: string;
+    fileId: string;
+    path: string;
+    body: string;
+    isTb: boolean;
+    isEmpty: boolean;
+  }> = [];
+
+  for (const f of files) {
+    const clean = f.content
+      .replace(/\/\/[^\n]*/g, ' ')
+      .replace(/\/\*[\s\S]*?\*\//g, ' ');
+    for (const m of clean.matchAll(/\bmodule\s+([a-zA-Z_][a-zA-Z0-9_]*)\b([\s\S]*?)\bendmodule\b/g)) {
+      const name = m[1];
+      const body = m[2] || '';
+      const strippedBody = body.replace(/\s+/g, '').replace(/^\([^)]*\);?/, '');
+      const hasTbConstructs = /\binitial\b|\$dumpfile|\$monitor|\$display|\$stop|\$finish|\$shm_open/.test(body);
+      mods.push({
+        name,
+        fileId: f.id,
+        path: f.path,
+        body,
+        isTb: /tb/i.test(name) || /tb_|_tb|test/i.test(f.path) || hasTbConstructs,
+        isEmpty: strippedBody.length === 0,
+      });
+    }
+  }
+
+  if (mods.length === 0) return cur;
+
+  const activeMods = activeFileId ? mods.filter((m) => m.fileId === activeFileId) : [];
+  const activeNonEmptyTbs = activeMods.filter((m) => m.isTb && !m.isEmpty);
+  // 1. If the open file contains an active testbench and configured top_module isn't in this file, prefer it
+  if (activeNonEmptyTbs.length > 0) {
+    if (cur && activeNonEmptyTbs.some((m) => m.name === cur)) return cur;
+    return activeNonEmptyTbs[activeNonEmptyTbs.length - 1].name;
+  }
+
+  // 2. If the open file is a DUT module, prefer a testbench that instantiates it (unless configured top already matches)
+  const activeDut = activeMods.find((m) => !m.isTb);
+  if (activeDut) {
+    const curMod = mods.find((m) => m.name === cur);
+    const curInstantiatesActive =
+      curMod && new RegExp(`\\b${activeDut.name}\\b\\s+(?:#\\s*\\([^;]*\\)\\s*)?[a-zA-Z_]\\w*\\s*\\(`).test(curMod.body);
+    if (cur && curInstantiatesActive) return cur;
+    const matchingTb = mods.find(
+      (m) =>
+        m.isTb &&
+        !m.isEmpty &&
+        new RegExp(`\\b${activeDut.name}\\b\\s+(?:#\\s*\\([^;]*\\)\\s*)?[a-zA-Z_]\\w*\\s*\\(`).test(m.body),
+    );
+    if (matchingTb) return matchingTb.name;
+  }
+
+  // 3. Respect configured topModule when present & valid
+  const curMod = cur ? mods.find((m) => m.name === cur) : undefined;
+  if (curMod && !curMod.isEmpty) return cur;
+
+  // 4. Prefer any non-empty testbench, then any testbench, then active module, then last module
+  const firstGoodTb = mods.find((m) => m.isTb && !m.isEmpty);
+  if (firstGoodTb) return firstGoodTb.name;
+  const anyTb = mods.find((m) => m.isTb);
+  if (anyTb) return anyTb.name;
+  if (activeMods.length > 0) return activeMods[0].name;
+  return mods[mods.length - 1].name;
+}
+
 export const useIdeStore = create<IdeState>((set, get) => ({
   projects: [],
   activeProject: null,
@@ -429,23 +503,16 @@ export const useIdeStore = create<IdeState>((set, get) => ({
   },
 
   compileProject: async () => {
-    const { activeProject, unsavedContent } = get();
+    const { activeProject, unsavedContent, activeFileId } = get();
     if (!activeProject) return;
     await get().saveAllDirty();
-    const files = (activeProject.files || [])
+    const hdlFileObjs = (activeProject.files || [])
       .filter((f) => /\.(v|sv|vh|svh)$/i.test(f.path))
-      .map((f) => ({ path: f.path, content: unsavedContent[f.id] ?? f.content }));
+      .map((f) => ({ id: f.id, path: f.path, content: unsavedContent[f.id] ?? f.content }));
+    const files = hdlFileObjs.map((f) => ({ path: f.path, content: f.content }));
 
     const clientSimId = makeSimId();
-    const resolvedTop = (() => {
-      const cur = (activeProject.topModule || '').trim();
-      const modNames = files.flatMap((f) =>
-        Array.from(f.content.matchAll(/\bmodule\s+([a-zA-Z_][a-zA-Z0-9_]*)\b/g)).map((m) => m[1]),
-      );
-      if (cur && modNames.includes(cur)) return cur;
-      const tbMod = modNames.find((n) => /tb/i.test(n)) || modNames[modNames.length - 1];
-      return tbMod || cur;
-    })();
+    const resolvedTop = resolveTopModuleForExecution(activeProject.topModule, hdlFileObjs, activeFileId);
     set((state) => ({
       compiling: true,
       activeSimId: clientSimId,
@@ -492,23 +559,16 @@ export const useIdeStore = create<IdeState>((set, get) => ({
   },
 
   runSimulation: async () => {
-    const { activeProject, unsavedContent } = get();
+    const { activeProject, unsavedContent, activeFileId } = get();
     if (!activeProject) return;
     await get().saveAllDirty();
-    const files = (activeProject.files || [])
+    const hdlFileObjs = (activeProject.files || [])
       .filter((f) => /\.(v|sv|vh|svh)$/i.test(f.path))
-      .map((f) => ({ path: f.path, content: unsavedContent[f.id] ?? f.content }));
+      .map((f) => ({ id: f.id, path: f.path, content: unsavedContent[f.id] ?? f.content }));
+    const files = hdlFileObjs.map((f) => ({ path: f.path, content: f.content }));
 
     const clientSimId = makeSimId();
-    const resolvedTop = (() => {
-      const cur = (activeProject.topModule || '').trim();
-      const modNames = files.flatMap((f) =>
-        Array.from(f.content.matchAll(/\bmodule\s+([a-zA-Z_][a-zA-Z0-9_]*)\b/g)).map((m) => m[1]),
-      );
-      if (cur && modNames.includes(cur)) return cur;
-      const tbMod = modNames.find((n) => /tb/i.test(n)) || modNames[modNames.length - 1];
-      return tbMod || cur;
-    })();
+    const resolvedTop = resolveTopModuleForExecution(activeProject.topModule, hdlFileObjs, activeFileId);
     set((state) => ({
       simulating: true,
       activeSimId: clientSimId,

@@ -148,6 +148,69 @@ endmodule
     assert out.vcd_content is not None
 
 
+def test_cadence_verilog_stop_shm_and_sv_auto_compat():
+    _require_sim()
+    cadence_dut = """module cadence_reg (D, clk, rst, Q);
+input D, clk, rst;
+output Q;
+reg Q;
+always @(posedge clk) begin
+  if (rst) Q <= 1'b0;
+  else Q <= D;
+end
+endmodule
+"""
+    cadence_tb = """`timescale 1ns/1ps
+module tb_cadence_reg;
+reg D = 0, clk = 0, rst = 1;
+wire Q;
+cadence_reg uut(D, clk, rst, Q);
+always #5 clk = ~clk;
+initial begin
+  $shm_open("waves.shm");
+  $shm_probe("AS");
+  #10 rst = 0; D = 1;
+  #12 $display("CADENCE_Q=%b", Q);
+  $stop;
+end
+endmodule
+"""
+    out = run_hdl_simulation(
+        files=[
+            {"path": "cadence_reg.v", "content": cadence_dut},
+            {"path": "tb_cadence_reg.v", "content": cadence_tb},
+        ],
+        top_module="tb_cadence_reg",
+        standard="2005",
+    )
+    assert out.success is True, out
+    assert out.exit_code == 0
+    assert "CADENCE_Q=1" in out.sim_stdout
+    assert out.vcd_content is not None
+
+    # SystemVerilog constructs pasted into default '2005' project must auto-compile with -g2012
+    sv_default = """`timescale 1ns/1ps
+module sv_default_tb;
+  logic clk = 0;
+  logic [1:0] cnt = 2'd0;
+  always #5 clk = ~clk;
+  always_ff @(posedge clk) cnt <= cnt + 2'd1;
+  initial begin
+    #16 $display("SV_AUTO_CNT=%0d", cnt);
+    $stop;
+  end
+endmodule
+"""
+    sv_out = run_hdl_simulation(
+        files=[{"path": "design.v", "content": sv_default}],
+        top_module="sv_default_tb",
+        standard="2005",
+    )
+    assert sv_out.success is True, sv_out
+    assert "SV_AUTO_CNT=2" in sv_out.sim_stdout
+    assert sv_out.vcd_content is not None
+
+
 def test_all_12_challenges_real_evaluation(client):
     _require_sim()
 

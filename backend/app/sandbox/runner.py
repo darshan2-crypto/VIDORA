@@ -417,12 +417,28 @@ def _select_compile_files(files: List[Dict[str, str]]) -> List[str]:
     return hdl_files
 
 
-def _std_flag(standard: str) -> str:
+def _std_flag(standard: str, files: Optional[List[Dict[str, str]]] = None) -> str:
     s = (standard or "").strip().lower()
     if s in ("2012", "sv", "systemverilog"):
         return "-g2012"
     if s == "2001":
         return "-g2001"
+    # Auto-enable SystemVerilog subset when user pastes .sv or unambiguous SV syntax into default Verilog-2005 project
+    if files and (
+        any((f.get("path") or "").lower().endswith(".sv") for f in files)
+        or any(
+            re.search(
+                r"\b(?:always_ff|always_comb|always_latch|typedef\s+(?:enum|struct))\b"
+                r"|\bfor\s*\(\s*int\s+"
+                r"|\b(?:input|output|inout)\s+logic\b"
+                r"|^\s*logic\s+(?:\[[^\]]+\]\s*)?[a-zA-Z_]",
+                _strip_verilog_comments(f.get("content") or ""),
+                re.MULTILINE,
+            )
+            for f in files
+        )
+    ):
+        return "-g2012"
     return "-g2005"
 
 
@@ -432,23 +448,50 @@ def _strip_verilog_comments(src: str) -> str:
     return pattern.sub(lambda m: m.group(0) if m.group(0).startswith('"') else " ", src)
 
 
+_VENDOR_WAVE_TASK_RE = re.compile(
+    r"\$(?:shm_open|shm_probe|shm_close|recordfile|recordvars|recordon|recordoff|"
+    r"vcdpluson|vcdplusoff|vcdplusfile|vcdplusmemon|fsdbDumpfile|fsdbDumpvars|"
+    r"fsdbDumpMDA|fsdbDumpon|fsdbDumpoff)\b(?:\s*\([^;]*\))?\s*;",
+    re.IGNORECASE,
+)
+
+
+def _normalize_vendor_wave_tasks(files: List[Dict[str, str]]) -> List[Dict[str, str]]:
+    """Replace Cadence/VCS/Verdi proprietary dump tasks in ephemeral compile copies while preserving line numbers."""
+    normalized: List[Dict[str, str]] = []
+    for f in files:
+        path = f.get("path") or ""
+        content = f.get("content") or ""
+        if path.lower().endswith((".v", ".sv")) and _VENDOR_WAVE_TASK_RE.search(content):
+            def _mask(m: re.Match) -> str:
+                nl = "\n" * m.group(0).count("\n")
+                return f"/* vendor dump task bridged to VCD */ ;{nl}"
+
+            new_content = _VENDOR_WAVE_TASK_RE.sub(_mask, content)
+            normalized.append({**f, "content": new_content})
+        else:
+            normalized.append(f)
+    return normalized
+
+
 def _prepare_auto_vcd_files(
     files: List[Dict[str, str]],
     hdl_files: List[str],
     top_module: str,
     compile_only: bool,
 ) -> tuple[List[Dict[str, str]], List[str], List[str]]:
-    """Inject a non-invasive VCD helper module when running a testbench that omits $dumpfile/$dumpvars."""
+    """Bridge Cadence/vendor dump calls and inject a non-invasive VCD helper when $dumpfile/$dumpvars is omitted."""
+    staged_files = _normalize_vendor_wave_tasks(files)
     base_tops = [top_module] if (top_module and re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", top_module)) else []
     if compile_only:
-        return files, hdl_files, base_tops
-    stripped_texts = [_strip_verilog_comments(f.get("content") or "") for f in files]
+        return staged_files, hdl_files, base_tops
+    stripped_texts = [_strip_verilog_comments(f.get("content") or "") for f in staged_files]
     if any("__vt_auto_vcd" in s or ("$dumpfile" in s and "$dumpvars" in s) for s in stripped_texts):
-        return files, hdl_files, base_tops
+        return staged_files, hdl_files, base_tops
 
     mod_candidates: List[tuple[str, bool, bool]] = []
     has_timescale = False
-    for f, clean in zip(files, stripped_texts):
+    for f, clean in zip(staged_files, stripped_texts):
         path = (f.get("path") or "").lower()
         if not path.endswith((".v", ".sv")):
             continue
@@ -461,7 +504,7 @@ def _prepare_auto_vcd_files(
             mod_candidates.append((mod_name, has_initial, is_tb_name))
 
     if not mod_candidates:
-        return files, hdl_files, base_tops
+        return staged_files, hdl_files, base_tops
 
     target_tb: Optional[str] = None
     if base_tops and any(name == base_tops[0] for name, _, _ in mod_candidates):
@@ -474,7 +517,7 @@ def _prepare_auto_vcd_files(
             target_tb = tb_hits[0]
 
     if not target_tb:
-        return files, hdl_files, base_tops
+        return staged_files, hdl_files, base_tops
 
     ts_line = "`timescale 1ns/1ps\n" if has_timescale else ""
     helper_content = (
@@ -487,7 +530,7 @@ def _prepare_auto_vcd_files(
     )
     ext = ".sv" if all(p.lower().endswith(".sv") for p in hdl_files) else ".v"
     helper_path = f"__vt_auto_vcd{ext}"
-    aug_files = list(files) + [{"path": helper_path, "content": helper_content}]
+    aug_files = list(staged_files) + [{"path": helper_path, "content": helper_content}]
     aug_hdl = list(hdl_files) + [helper_path]
     return aug_files, aug_hdl, [target_tb, "__vt_auto_vcd"]
 
@@ -511,7 +554,7 @@ def run_hdl_simulation(
     )
     resolved_top = top_targets[0] if len(top_targets) == 1 else top_module
     extra_tops = top_targets if len(top_targets) > 1 else None
-    std_flag = _std_flag(standard)
+    std_flag = _std_flag(standard, run_files)
     sim_id = simulation_id or str(uuid.uuid4())
     started = time.perf_counter()
 
@@ -702,7 +745,7 @@ def _run_in_local_or_docker(
                     backend_mode=mode,
                 )
 
-            vvp_base = [settings.vvp_path if mode == "native" else "vvp", "sim_out.vvp"]
+            vvp_base = [settings.vvp_path if mode == "native" else "vvp", "-n", "sim_out.vvp"]
             sim_cmd = (docker_prefix + vvp_base) if mode == "docker" else vvp_base
             s_rc, s_out, s_err, s_to = _run_subprocess_with_limits(
                 sim_cmd,
@@ -901,7 +944,7 @@ def _run_in_wsl(
             "--",
             "bash",
             "-c",
-            f"cd {job_dir} && ulimit -t {cpu_s} -v {mem_kb} && timeout {settings.sim_timeout_seconds}s vvp sim_out.vvp",
+            f"cd {job_dir} && ulimit -t {cpu_s} -v {mem_kb} && timeout {settings.sim_timeout_seconds}s vvp -n sim_out.vvp",
         ]
         s_rc, s_out, s_err, s_to = _run_subprocess_with_limits(
             s_cmd,
