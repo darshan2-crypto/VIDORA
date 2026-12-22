@@ -8,12 +8,79 @@ import type {
   WaveformData,
 } from '@/types';
 
+export interface SyncedRtlSnapshot {
+  projectId: string | null;
+  projectName: string;
+  filePath: string;
+  content: string;
+  files: Array<{ path: string; content: string }>;
+  version: number;
+}
+
+const SYNCED_RTL_STORAGE_KEY = 'vidora_synced_rtl_v1';
+
+function isTestbenchPathOrCode(path: string, content: string): boolean {
+  const base = path.replace(/\\/g, '/').split('/').pop() || path;
+  if (/^(tb_|.*_tb\.(?:v|sv)$)/i.test(base)) return true;
+  if (/\$dumpvars\b|\binitial\s+begin\b/.test(content) && !/\b(?:input|output|inout)\b/.test(content)) return true;
+  return false;
+}
+
+export function buildSyncedRtlSnapshot(
+  proj: Project | null,
+  activeFileId: string | null,
+  unsavedContent: Record<string, string>,
+  prevVersion: number,
+): SyncedRtlSnapshot | null {
+  if (!proj || proj.projectType === 'circuit') return null;
+  const hdlFiles = (proj.files || [])
+    .filter((f) => /\.(v|sv|vh|svh)$/i.test(f.path))
+    .map((f) => ({ id: f.id, path: f.path, content: unsavedContent[f.id] ?? f.content }));
+  if (hdlFiles.length === 0) return null;
+
+  const activeFile = hdlFiles.find((f) => f.id === activeFileId);
+  const chosen =
+    (activeFile && !isTestbenchPathOrCode(activeFile.path, activeFile.content) ? activeFile : null) ||
+    hdlFiles.find((f) => !isTestbenchPathOrCode(f.path, f.content)) ||
+    activeFile ||
+    hdlFiles[0];
+
+  const snapshot: SyncedRtlSnapshot = {
+    projectId: proj.id,
+    projectName: proj.name,
+    filePath: chosen.path,
+    content: chosen.content,
+    files: hdlFiles.map(({ path, content }) => ({ path, content })),
+    version: prevVersion + 1,
+  };
+  try {
+    localStorage.setItem(SYNCED_RTL_STORAGE_KEY, JSON.stringify(snapshot));
+  } catch {
+    // ignore storage quota errors
+  }
+  return snapshot;
+}
+
+function loadInitialSyncedRtl(): SyncedRtlSnapshot | null {
+  try {
+    const raw = localStorage.getItem(SYNCED_RTL_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as SyncedRtlSnapshot;
+      if (parsed && typeof parsed.content === 'string') return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
 interface IdeState {
   projects: Project[];
   activeProject: Project | null;
   openFileIds: string[];
   activeFileId: string | null;
   unsavedContent: Record<string, string>;
+  syncedRtl: SyncedRtlSnapshot | null;
   simulating: boolean;
   compiling: boolean;
   activeSimId: string | null;
@@ -56,6 +123,7 @@ interface IdeState {
   resetSimulationState: () => void;
   clearConsole: () => void;
   setBottomTab: (tab: 'console' | 'tests' | 'debug' | 'waveform') => void;
+  setSyncedRtlSource: (filePath: string, content: string) => void;
 }
 
 let bootLock: Promise<void> | null = null;
@@ -71,6 +139,7 @@ export const useIdeStore = create<IdeState>((set, get) => ({
   openFileIds: [],
   activeFileId: null,
   unsavedContent: {},
+  syncedRtl: loadInitialSyncedRtl(),
   simulating: false,
   compiling: false,
   activeSimId: null,
@@ -136,10 +205,16 @@ export const useIdeStore = create<IdeState>((set, get) => ({
         openFileIds: [],
         activeFileId: null,
         unsavedContent: {},
+        syncedRtl: null,
         lastSimulation: null,
         waveform: null,
         diagnostics: [],
       });
+      try {
+        localStorage.removeItem(SYNCED_RTL_STORAGE_KEY);
+      } catch {
+        // ignore
+      }
     }
     set((s) => ({ projects: s.projects.filter((p) => p.id !== projectId) }));
   },
@@ -183,11 +258,14 @@ export const useIdeStore = create<IdeState>((set, get) => ({
       const proj = await api.getProject(projectId);
       const files = proj.files || [];
       const entry = files.find((f) => f.isEntrypoint) || files[0];
+      const nextActiveId = entry ? entry.id : null;
+      const syncedRtl = buildSyncedRtlSnapshot(proj, nextActiveId, {}, get().syncedRtl?.version ?? 0);
       set({
         activeProject: proj,
         openFileIds: files.slice(0, 4).map((f) => f.id),
-        activeFileId: entry ? entry.id : null,
+        activeFileId: nextActiveId,
         unsavedContent: {},
+        syncedRtl: syncedRtl ?? get().syncedRtl,
         lastSimulation: null,
         waveform: null,
         diagnostics: [],
@@ -205,11 +283,14 @@ export const useIdeStore = create<IdeState>((set, get) => ({
     await get().loadProjects();
     const files = proj.files || [];
     const entry = files.find((f) => f.isEntrypoint) || files[0];
+    const nextActiveId = entry ? entry.id : null;
+    const syncedRtl = buildSyncedRtlSnapshot(proj, nextActiveId, {}, get().syncedRtl?.version ?? 0);
     set({
       activeProject: proj,
       openFileIds: files.map((f) => f.id),
-      activeFileId: entry ? entry.id : null,
+      activeFileId: nextActiveId,
       unsavedContent: {},
+      syncedRtl: syncedRtl ?? get().syncedRtl,
       lastSimulation: null,
       waveform: null,
       diagnostics: [],
@@ -220,10 +301,12 @@ export const useIdeStore = create<IdeState>((set, get) => ({
   },
 
   selectFileTab: (fileId) => {
-    const { openFileIds } = get();
+    const { openFileIds, activeProject, unsavedContent, syncedRtl } = get();
+    const nextSynced = buildSyncedRtlSnapshot(activeProject, fileId, unsavedContent, syncedRtl?.version ?? 0);
     set({
       openFileIds: openFileIds.includes(fileId) ? openFileIds : [...openFileIds, fileId],
       activeFileId: fileId,
+      syncedRtl: nextSynced ?? syncedRtl,
     });
   },
 
@@ -247,7 +330,13 @@ export const useIdeStore = create<IdeState>((set, get) => ({
       } else {
         nextUnsaved[fileId] = content;
       }
-      return { unsavedContent: nextUnsaved };
+      const nextSynced = buildSyncedRtlSnapshot(
+        state.activeProject,
+        fileId,
+        nextUnsaved,
+        state.syncedRtl?.version ?? 0,
+      );
+      return { unsavedContent: nextUnsaved, syncedRtl: nextSynced ?? state.syncedRtl };
     });
   },
 
@@ -516,4 +605,30 @@ export const useIdeStore = create<IdeState>((set, get) => ({
 
   clearConsole: () => set({ consoleLines: [] }),
   setBottomTab: (tab) => set({ bottomTab: tab }),
+  setSyncedRtlSource: (filePath, content) => {
+    const state = get();
+    const matchingFile = state.activeProject?.files?.find((f) => f.path === filePath);
+    if (matchingFile) {
+      get().updateBuffer(matchingFile.id, content);
+      return;
+    }
+    const prevFiles = state.syncedRtl?.files || [];
+    const nextFiles = prevFiles.some((f) => f.path === filePath)
+      ? prevFiles.map((f) => (f.path === filePath ? { ...f, content } : f))
+      : [{ path: filePath, content }, ...prevFiles];
+    const nextSnapshot: SyncedRtlSnapshot = {
+      projectId: state.syncedRtl?.projectId ?? state.activeProject?.id ?? null,
+      projectName: state.syncedRtl?.projectName ?? state.activeProject?.name ?? 'Custom Verilog RTL',
+      filePath,
+      content,
+      files: nextFiles,
+      version: (state.syncedRtl?.version ?? 0) + 1,
+    };
+    try {
+      localStorage.setItem(SYNCED_RTL_STORAGE_KEY, JSON.stringify(nextSnapshot));
+    } catch {
+      // ignore
+    }
+    set({ syncedRtl: nextSnapshot });
+  },
 }));

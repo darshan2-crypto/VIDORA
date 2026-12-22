@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { useParams, useSearchParams } from 'react-router-dom';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import Editor, { type OnMount } from '@monaco-editor/react';
 import type * as Monaco from 'monaco-editor';
 import {
@@ -13,6 +13,7 @@ import {
   FileCode2,
   FilePlus2,
   FolderPlus,
+  GitBranch,
   Hammer,
   ListChecks,
   PanelBottomClose,
@@ -55,6 +56,7 @@ function loadSavedLayout(): { leftW: number; rightW: number; bottomH: number } {
 
 export const PlaygroundPage: React.FC = () => {
   const { projectId } = useParams<{ projectId?: string }>();
+  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const simParam = searchParams.get('sim');
   const { user, updateSettings } = useAuthStore();
@@ -477,6 +479,22 @@ export const PlaygroundPage: React.FC = () => {
               className="px-2 py-1 rounded border border-[#263042] text-slate-400 text-xs hover:text-slate-100"
             >
               Clear Console
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate('/circuit?sync=rtl')}
+              title="Generate Visual Circuit from this Verilog code"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-amber-500/40 bg-amber-500/10 text-amber-200 text-xs hover:bg-amber-500/20"
+            >
+              <Cpu className="w-3.5 h-3.5" /> Circuit
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate('/fsm?sync=rtl')}
+              title="Generate FSM Diagram from this Verilog code"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-cyan-500/40 bg-cyan-500/10 text-cyan-200 text-xs hover:bg-cyan-500/20"
+            >
+              <GitBranch className="w-3.5 h-3.5" /> FSM
             </button>
           </div>
 

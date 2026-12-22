@@ -69,9 +69,19 @@ test.describe('VIDORA Full-Stack End-to-End Integration', () => {
     await page.getByRole('button', { name: /Auto-Fix/i }).click();
     await expect(page.getByText(/AI Assistant/i)).toBeVisible({ timeout: 10_000 });
 
-    // 4. Visual Circuit Designer: Add & remove gates, Truth Table, Simulate Waveform, sequential DFF step
+    // 4. Visual Circuit Designer: Auto-synced from active RTL + dynamic RTL edit + Preset Truth Table + DFF
     await page.getByRole('link', { name: 'Circuit Designer' }).first().click();
     await expect(page).toHaveURL(/\/circuit/);
+    await expect(page.getByText(/Synced Circuit from 'counter4\.v'/i)).toBeVisible({ timeout: 10_000 });
+    await page.getByTitle(/View or Edit Verilog RTL to Auto-Generate Circuit/i).click();
+    await page.getByLabel('Verilog RTL Circuit Source').fill(
+      'module custom_nand(input wire a, b, output wire out_nand); assign out_nand = ~(a & b); endmodule',
+    );
+    await page.getByRole('button', { name: 'Apply Code to Circuit' }).click();
+    await expect(page.getByText('NAND').first()).toBeVisible();
+    await expect(page.getByText('OUT_NAND').first()).toBeVisible();
+
+    await page.getByLabel('Load Preset or Saved Circuit').selectOption('preset:half_adder');
     await page.getByRole('button', { name: /^OR Gate/i }).click();
     await expect(page.getByRole('button', { name: 'Remove OR1' })).toBeVisible();
     await page.getByRole('button', { name: 'Remove OR1' }).click();
@@ -87,9 +97,29 @@ test.describe('VIDORA Full-Stack End-to-End Integration', () => {
     await page.getByRole('button', { name: /Step Tick/i }).click();
     await page.getByRole('button', { name: /Step Tick/i }).click();
 
-    // 5. FSM Visualizer: Add state, add transition, remove state, Step & Run All
+    // 5. FSM Visualizer: Dynamic Verilog-to-FSM sync + add/remove state, Step & Run All
     await page.getByRole('link', { name: 'FSM Visualizer' }).first().click();
     await expect(page).toHaveURL(/\/fsm/);
+    await page.getByRole('button', { name: /Sync RTL Code/i }).click();
+    await page.getByLabel('Verilog FSM RTL Source').fill(`
+      module traffic_ctrl(input wire clk, rst_n, car_wait, output reg green_ok);
+        localparam [1:0] S_GREEN=0, S_YELLOW=1, S_RED=2;
+        reg [1:0] state, next_state;
+        always @(posedge clk) if (!rst_n) state <= S_GREEN; else state <= next_state;
+        always @(*) begin
+          case (state)
+            S_GREEN: next_state = car_wait ? S_YELLOW : S_GREEN;
+            S_YELLOW: next_state = S_RED;
+            S_RED: next_state = car_wait ? S_RED : S_GREEN;
+          endcase
+          green_ok = (state == S_GREEN);
+        end
+      endmodule
+    `);
+    await page.getByRole('button', { name: 'Apply Code to FSM' }).click();
+    await expect(page.getByLabel('Edit state S_YELLOW')).toBeVisible();
+    await expect(page.getByLabel('Edit state S_RED')).toBeVisible();
+    await page.getByLabel('Load FSM Preset or Saved Project').selectOption('preset:detector_101');
     await page.getByPlaceholder('New state (e.g. S_ERR)').fill('S_ERR');
     await page.getByRole('button', { name: 'State', exact: true }).click();
     await expect(page.getByLabel('Edit state S_ERR')).toBeVisible();

@@ -7,6 +7,8 @@ import {
   validateCircuitGraph,
   type CircuitNode,
 } from '@/engines/visual/circuitEngine';
+import { parseVerilogToCircuit } from '@/engines/visual/verilogToCircuit';
+import { parseVerilogToFsm } from '@/engines/visual/verilogToFsm';
 import { formatBusValue, parseVcdClient, valueAtTime } from '@/engines/waveform/vcdParser';
 import { extractVerilogModules } from '@/utils/verilogHighlight';
 import { extractEditableSampleCases, formatElapsedTime, formatVerilogSource } from '@/utils/verilogFormatter';
@@ -214,5 +216,78 @@ describe('LeetCode Sample Case Parser & Verilog Formatter', () => {
     expect(roundTrip.items[0].code).toContain('q <= d');
     expect(roundTrip.items[0].attachments?.[0].filename).toBe('timing_notes.pdf');
     expect(roundTrip.items[0].attachments?.[0].pageCount).toBe(2);
+  });
+});
+
+describe('Dynamic Verilog-to-Circuit and Verilog-to-FSM Engines', () => {
+  it('synthesizes distinct visual circuit topologies when Verilog code changes', () => {
+    const nandXor = parseVerilogToCircuit(
+      'module custom_logic(input wire a, b, c, output wire y); assign y = ~(a & b) ^ c; endmodule',
+    );
+    expect(nandXor.valid).toBe(true);
+    expect(nandXor.nodes.some((n) => n.data.componentType === 'NAND')).toBe(true);
+    expect(nandXor.nodes.some((n) => n.data.componentType === 'XOR')).toBe(true);
+    expect(nandXor.nodes.some((n) => n.data.label === 'Y')).toBe(true);
+
+    const fa = parseVerilogToCircuit(
+      'module fa(input wire a, b, cin, output wire sum, cout); assign {cout, sum} = a + b + cin; endmodule',
+    );
+    expect(fa.valid).toBe(true);
+    expect(fa.nodes.filter((n) => n.data.componentType === 'XOR').length).toBe(2);
+    expect(fa.nodes.some((n) => n.data.componentType === 'OR')).toBe(true);
+    const faSim = runVisualCircuitSimulation(fa.nodes, fa.edges, 1);
+    expect(faSim.validation.valid).toBe(true);
+
+    const dff = parseVerilogToCircuit(
+      'module dff_m(input wire clk, rst_n, d, output reg q); always @(posedge clk) if (!rst_n) q <= 0; else q <= d; endmodule',
+    );
+    expect(dff.valid).toBe(true);
+    expect(dff.nodes.some((n) => n.data.componentType === 'CLOCK')).toBe(true);
+    expect(dff.nodes.some((n) => n.data.componentType === 'DFF')).toBe(true);
+  });
+
+  it('extracts distinct state machines dynamically from different Verilog FSM codes', () => {
+    const trafficFsm = parseVerilogToFsm(`
+      module traffic_ctrl(input wire clk, rst_n, car_wait, output reg green_ok);
+        localparam [1:0] S_GREEN=0, S_YELLOW=1, S_RED=2;
+        reg [1:0] state, next_state;
+        always @(posedge clk) if (!rst_n) state <= S_GREEN; else state <= next_state;
+        always @(*) begin
+          case (state)
+            S_GREEN: next_state = car_wait ? S_YELLOW : S_GREEN;
+            S_YELLOW: next_state = S_RED;
+            S_RED: next_state = car_wait ? S_RED : S_GREEN;
+            default: next_state = S_GREEN;
+          endcase
+          green_ok = (state == S_GREEN);
+        end
+      endmodule
+    `);
+    expect(trafficFsm.isFsm).toBe(true);
+    expect(trafficFsm.moduleName).toBe('traffic_ctrl');
+    expect(trafficFsm.states.map((s) => s.name)).toEqual(['S_GREEN', 'S_YELLOW', 'S_RED']);
+    expect(trafficFsm.transitions.length).toBeGreaterThanOrEqual(4);
+    expect(trafficFsm.states[0].mooreOut).toBe('1');
+
+    const lockMealy = parseVerilogToFsm(`
+      module door_lock(input wire clk, rst_n, key_ok, output reg unlock);
+        localparam [1:0] LOCKED=0, STEP1=1, OPEN=2;
+        reg [1:0] st, nxt;
+        always @(posedge clk) if (!rst_n) st <= LOCKED; else st <= nxt;
+        always @(*) begin
+          case (st)
+            LOCKED: if (key_ok) begin nxt = STEP1; unlock = 1'b0; end else begin nxt = LOCKED; unlock = 1'b0; end
+            STEP1:  if (key_ok) begin nxt = OPEN;  unlock = 1'b1; end else begin nxt = LOCKED; unlock = 1'b0; end
+            OPEN:   begin nxt = LOCKED; unlock = 1'b1; end
+          endcase
+        end
+      endmodule
+    `);
+    expect(lockMealy.isFsm).toBe(true);
+    expect(lockMealy.machineType).toBe('mealy');
+    expect(lockMealy.states.map((s) => s.name)).toEqual(['LOCKED', 'STEP1', 'OPEN']);
+
+    const combOnly = parseVerilogToFsm('module and2(input wire a, b, output wire y); assign y = a & b; endmodule');
+    expect(combOnly.isFsm).toBe(false);
   });
 });

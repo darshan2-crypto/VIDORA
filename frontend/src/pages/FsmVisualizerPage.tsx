@@ -1,8 +1,10 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { Code2, FastForward, GitBranch, Play, Plus, RotateCcw, Save, StepForward, Trash2 } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
+import { Code2, FastForward, GitBranch, Play, Plus, RefreshCw, RotateCcw, Save, StepForward, Trash2 } from 'lucide-react';
 import { AppShell } from '@/layouts/AppShell';
+import { parseVerilogToFsm } from '@/engines/visual/verilogToFsm';
 import { api } from '@/services/api';
+import { useIdeStore } from '@/stores/useIdeStore';
 import type { Project } from '@/types';
 
 interface FsmStateNode {
@@ -114,6 +116,10 @@ const FSM_PRESETS: Record<string, FsmPreset> = {
 
 export const FsmVisualizerPage: React.FC = () => {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const syncedRtl = useIdeStore((s) => s.syncedRtl);
+  const setSyncedRtlSource = useIdeStore((s) => s.setSyncedRtlSource);
+
   const [machineType, setMachineType] = useState<'moore' | 'mealy'>('moore');
   const [moduleName, setModuleName] = useState('fsm_101');
   const [inputName, setInputName] = useState('din');
@@ -128,6 +134,12 @@ export const FsmVisualizerPage: React.FC = () => {
   const [loadedJsonFileId, setLoadedJsonFileId] = useState<string | null>(null);
   const [selectedPresetKey, setSelectedPresetKey] = useState<string>('preset:detector_101');
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
+  const [rtlSyncEnabled, setRtlSyncEnabled] = useState<boolean>(true);
+  const [showRtlDrawer, setShowRtlDrawer] = useState<boolean>(false);
+  const [rtlDraftPath, setRtlDraftPath] = useState<string>('fsm.v');
+  const [rtlDraftCode, setRtlDraftCode] = useState<string>('');
+  const lastVersionRef = useRef<number>(-1);
+  const lastAppliedFsmKeyRef = useRef<string>('');
 
   // Interactive stepper
   const [currentStateId, setCurrentStateId] = useState('s0');
@@ -153,11 +165,75 @@ export const FsmVisualizerPage: React.FC = () => {
       .catch(() => {});
   }, []);
 
+  const applyVerilogToFsm = useCallback((code: string, sourcePath: string, announceNonFsm = false) => {
+    const parsed = parseVerilogToFsm(code);
+    if (!parsed.isFsm) {
+      if (announceNonFsm) {
+        setStatusBanner(parsed.summary);
+      }
+      return false;
+    }
+    setMachineType(parsed.machineType);
+    setModuleName(parsed.moduleName);
+    setInputName(parsed.inputName);
+    setOutputName(parsed.outputName);
+    setBitStream(parsed.bitStream);
+    setStates(parsed.states);
+    setTransitions(parsed.transitions);
+    setInitialStateId(parsed.initialStateId);
+    setCurrentStateId(parsed.initialStateId);
+    setTrFrom(parsed.states[0]?.id || '');
+    setTrTo(parsed.states[1]?.id || parsed.states[0]?.id || '');
+    setStreamIdx(0);
+    setStepHistory([]);
+    setLoadedProjectId(null);
+    setLoadedJsonFileId(null);
+    setSelectedPresetKey('synced:rtl');
+    setStatusBanner(`Synced FSM from '${sourcePath}': ${parsed.summary}`);
+    return true;
+  }, []);
+
+  useEffect(() => {
+    if (syncedRtl) {
+      const vChanged = syncedRtl.version !== lastVersionRef.current;
+      const explicitSync = searchParams.get('sync') === 'rtl';
+      if (vChanged || explicitSync) {
+        lastVersionRef.current = syncedRtl.version;
+        setRtlSyncEnabled(true);
+      }
+    }
+  }, [syncedRtl, searchParams]);
+
+  useEffect(() => {
+    if (loadedProjectId || !rtlSyncEnabled || !syncedRtl) return;
+    setRtlDraftPath(syncedRtl.filePath);
+    setRtlDraftCode(syncedRtl.content);
+    const key = `${syncedRtl.filePath}::${syncedRtl.version}::${syncedRtl.content}`;
+    if (key === lastAppliedFsmKeyRef.current) return;
+    lastAppliedFsmKeyRef.current = key;
+
+    // Prefer active file if it is an FSM; otherwise inspect sibling non-TB HDL files in the project
+    const activeParsed = parseVerilogToFsm(syncedRtl.content);
+    if (activeParsed.isFsm) {
+      applyVerilogToFsm(syncedRtl.content, syncedRtl.filePath, true);
+      return;
+    }
+    const siblingFsm = syncedRtl.files.find((f) => f.path !== syncedRtl.filePath && !/tb_/i.test(f.path) && parseVerilogToFsm(f.content).isFsm);
+    if (siblingFsm) {
+      setRtlDraftPath(siblingFsm.path);
+      setRtlDraftCode(siblingFsm.content);
+      applyVerilogToFsm(siblingFsm.content, siblingFsm.path, true);
+    } else if (searchParams.get('sync') === 'rtl') {
+      setStatusBanner(activeParsed.summary);
+    }
+  }, [loadedProjectId, rtlSyncEnabled, syncedRtl, searchParams, applyVerilogToFsm]);
+
   const stateMap = useMemo(() => new Map(states.map((s) => [s.id, s])), [states]);
 
   const applyPreset = (key: string) => {
     const p = FSM_PRESETS[key];
     if (!p) return;
+    setRtlSyncEnabled(false);
     setMachineType(p.machineType);
     setModuleName(p.moduleName);
     setInputName(p.inputName);
@@ -537,12 +613,16 @@ endmodule
               value={selectedPresetKey}
               onChange={(e) => {
                 const v = e.target.value;
-                if (v.startsWith('preset:')) applyPreset(v.replace('preset:', ''));
+                if (v === 'synced:rtl' && syncedRtl) {
+                  setRtlSyncEnabled(true);
+                  applyVerilogToFsm(syncedRtl.content, syncedRtl.filePath, true);
+                } else if (v.startsWith('preset:')) applyPreset(v.replace('preset:', ''));
                 else if (v) loadSavedFsmProject(v);
               }}
               className="px-2.5 py-1.5 rounded bg-[#111827] border border-[#263042] text-xs text-slate-200"
             >
               <option value="">Load Preset / Saved FSM...</option>
+              {syncedRtl && <option value="synced:rtl">Synced RTL: {syncedRtl.filePath}</option>}
               <optgroup label="Presets">
                 {Object.entries(FSM_PRESETS).map(([k, p]) => (
                   <option key={k} value={`preset:${k}`}>
@@ -580,6 +660,18 @@ endmodule
 
             <button
               type="button"
+              onClick={() => setShowRtlDrawer((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded border text-xs ${
+                showRtlDrawer || (rtlSyncEnabled && selectedPresetKey === 'synced:rtl')
+                  ? 'border-cyan-500/50 bg-cyan-500/15 text-cyan-200'
+                  : 'border-[#263042] bg-[#161b22] text-slate-200 hover:border-cyan-500/40'
+              }`}
+            >
+              <RefreshCw className="w-3.5 h-3.5" /> Sync RTL Code
+            </button>
+
+            <button
+              type="button"
               onClick={handleSaveFsmProject}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-[#263042] bg-[#161b22] text-xs text-slate-200 hover:border-cyan-500/40"
             >
@@ -600,6 +692,68 @@ endmodule
           <div className="px-3 py-1.5 rounded border border-cyan-500/30 bg-cyan-500/10 text-xs text-cyan-200 flex justify-between">
             <span>{statusBanner}</span>
             <button type="button" aria-label="Dismiss status message" onClick={() => setStatusBanner(null)}>×</button>
+          </div>
+        )}
+
+        {showRtlDrawer && (
+          <div className="p-3.5 rounded-lg border border-[#263042] bg-[#111827] space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2">
+                <span className="font-semibold text-cyan-300">Live Verilog FSM RTL -&gt; State Diagram</span>
+                {syncedRtl && syncedRtl.files.length > 0 && (
+                  <select
+                    aria-label="Select RTL File for FSM"
+                    value={rtlDraftPath}
+                    onChange={(e) => {
+                      const nextPath = e.target.value;
+                      const found = syncedRtl.files.find((f) => f.path === nextPath);
+                      setRtlDraftPath(nextPath);
+                      if (found) {
+                        setRtlDraftCode(found.content);
+                        setRtlSyncEnabled(true);
+                        setSyncedRtlSource(found.path, found.content);
+                      }
+                    }}
+                    className="px-2 py-0.5 rounded bg-[#0d1117] border border-[#263042] font-mono text-[11px] text-slate-200"
+                  >
+                    {syncedRtl.files.map((f) => (
+                      <option key={f.path} value={f.path}>
+                        {f.path}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRtlSyncEnabled(true);
+                    setSyncedRtlSource(rtlDraftPath || 'fsm.v', rtlDraftCode);
+                    applyVerilogToFsm(rtlDraftCode, rtlDraftPath || 'fsm.v', true);
+                  }}
+                  className="px-3 py-1 rounded bg-cyan-500 text-slate-950 font-semibold hover:bg-cyan-400"
+                >
+                  Apply Code to FSM
+                </button>
+                <button type="button" onClick={() => setShowRtlDrawer(false)} className="text-slate-400 hover:text-white px-1">
+                  Close
+                </button>
+              </div>
+            </div>
+            <textarea
+              aria-label="Verilog FSM RTL Source"
+              value={rtlDraftCode}
+              onChange={(e) => {
+                const next = e.target.value;
+                setRtlDraftCode(next);
+                setRtlSyncEnabled(true);
+                setSyncedRtlSource(rtlDraftPath || 'fsm.v', next);
+              }}
+              rows={6}
+              placeholder="Paste or edit FSM Verilog code with localparam states and case(state) — Diagram updates automatically..."
+              className="w-full p-2 rounded bg-[#0d1117] border border-[#263042] font-mono text-[11px] text-slate-200 focus:outline-none focus:border-cyan-500"
+            />
           </div>
         )}
 

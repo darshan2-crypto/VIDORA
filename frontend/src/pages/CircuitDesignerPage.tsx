@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   addEdge,
   Background,
@@ -26,6 +26,7 @@ import {
   Cpu,
   Play,
   Redo2,
+  RefreshCw,
   RotateCcw,
   Save,
   Sliders,
@@ -44,7 +45,9 @@ import {
   type CircuitNode,
   type ComponentType,
 } from '@/engines/visual/circuitEngine';
+import { parseVerilogToCircuit } from '@/engines/visual/verilogToCircuit';
 import { api } from '@/services/api';
+import { useIdeStore } from '@/stores/useIdeStore';
 import type { LogicValue, Project, WaveformData } from '@/types';
 
 const nodeTypes: NodeTypes = {
@@ -149,7 +152,10 @@ interface HistorySnapshot {
 
 export const CircuitDesignerPage: React.FC = () => {
   const { projectId } = useParams<{ projectId?: string }>();
+  const [searchParams] = useSearchParams();
   const navigate = useNavigate();
+  const syncedRtl = useIdeStore((s) => s.syncedRtl);
+  const setSyncedRtlSource = useIdeStore((s) => s.setSyncedRtlSource);
 
   const [nodes, setNodes, rawOnNodesChange] = useNodesState<CircuitNode>(CIRCUIT_PRESETS.half_adder.nodes);
   const [edges, setEdges, rawOnEdgesChange] = useEdgesState<Edge>(CIRCUIT_PRESETS.half_adder.edges);
@@ -158,6 +164,12 @@ export const CircuitDesignerPage: React.FC = () => {
   const [redoStack, setRedoStack] = useState<HistorySnapshot[]>([]);
 
   const [circuitProject, setCircuitProject] = useState<Project | null>(null);
+  const [rtlSyncEnabled, setRtlSyncEnabled] = useState<boolean>(() => !projectId);
+  const [showRtlDrawer, setShowRtlDrawer] = useState<boolean>(false);
+  const [rtlDraftPath, setRtlDraftPath] = useState<string>('design.v');
+  const [rtlDraftCode, setRtlDraftCode] = useState<string>('');
+  const lastRtlVersionRef = useRef<number>(-1);
+  const lastAppliedKeyRef = useRef<string>('');
   const [circuitFileId, setCircuitFileId] = useState<string | null>(null);
   const [savedProjects, setSavedProjects] = useState<Project[]>([]);
   const [tickCount, setTickCount] = useState(16);
@@ -257,6 +269,51 @@ export const CircuitDesignerPage: React.FC = () => {
   useEffect(() => {
     loadCircuitProjects();
   }, [loadCircuitProjects]);
+
+  const applyVerilogToCircuit = useCallback(
+    (code: string, sourceName: string) => {
+      const parsed = parseVerilogToCircuit(code);
+      if (!parsed.valid) {
+        setStatusBanner(parsed.warnings[0] || parsed.summary);
+        return false;
+      }
+      setNodes(parsed.nodes);
+      setEdges(parsed.edges);
+      setSeqState({});
+      setPrevClk({});
+      setCurrentTick(0);
+      setWaveform(null);
+      setCircuitProject(null);
+      setCircuitFileId(null);
+      setSelectedPreset('synced:rtl');
+      setStatusBanner(`Synced Circuit from '${sourceName}': ${parsed.summary}`);
+      return true;
+    },
+    [setNodes, setEdges],
+  );
+
+  // Re-enable RTL sync automatically whenever user writes/modifies RTL code or opens /circuit?sync=rtl
+  useEffect(() => {
+    if (!projectId && syncedRtl) {
+      const vChanged = syncedRtl.version !== lastRtlVersionRef.current;
+      const explicitSync = searchParams.get('sync') === 'rtl';
+      if ((vChanged || explicitSync) && syncedRtl.content.trim()) {
+        lastRtlVersionRef.current = syncedRtl.version;
+        setRtlSyncEnabled(true);
+      }
+    }
+  }, [projectId, syncedRtl, searchParams]);
+
+  // Apply parsed circuit automatically whenever rtlSyncEnabled && syncedRtl content changes
+  useEffect(() => {
+    if (projectId || !rtlSyncEnabled || !syncedRtl?.content?.trim()) return;
+    setRtlDraftPath(syncedRtl.filePath);
+    setRtlDraftCode(syncedRtl.content);
+    const key = `${syncedRtl.filePath}::${syncedRtl.version}::${syncedRtl.content}`;
+    if (key === lastAppliedKeyRef.current) return;
+    lastAppliedKeyRef.current = key;
+    applyVerilogToCircuit(syncedRtl.content, syncedRtl.filePath);
+  }, [projectId, rtlSyncEnabled, syncedRtl, applyVerilogToCircuit]);
 
   useEffect(() => {
     const onEsc = (e: KeyboardEvent) => {
@@ -415,6 +472,7 @@ export const CircuitDesignerPage: React.FC = () => {
     const preset = CIRCUIT_PRESETS[presetKey];
     if (!preset) return;
     pushHistory(nodes, edges);
+    setRtlSyncEnabled(false);
     setNodes(preset.nodes.map((n) => ({ ...n, data: { ...n.data } })));
     setEdges(preset.edges.map((e) => ({ ...e })));
     setSeqState({});
@@ -429,6 +487,7 @@ export const CircuitDesignerPage: React.FC = () => {
 
   const handleClearCanvas = () => {
     pushHistory(nodes, edges);
+    setRtlSyncEnabled(false);
     setNodes([]);
     setEdges([]);
     setSeqState({});
@@ -580,7 +639,10 @@ export const CircuitDesignerPage: React.FC = () => {
               value={selectedPreset}
               onChange={(e) => {
                 const val = e.target.value;
-                if (val.startsWith('preset:')) {
+                if (val === 'synced:rtl' && syncedRtl) {
+                  setRtlSyncEnabled(true);
+                  applyVerilogToCircuit(syncedRtl.content, syncedRtl.filePath);
+                } else if (val.startsWith('preset:')) {
                   loadPreset(val.replace('preset:', ''));
                 } else if (val) {
                   navigate(`/circuit/${val}`);
@@ -589,6 +651,9 @@ export const CircuitDesignerPage: React.FC = () => {
               className="px-2 py-1 rounded bg-[#0d1117] border border-[#263042] text-xs text-slate-200 max-w-[175px]"
             >
               <option value="">Load Preset / Saved...</option>
+              {syncedRtl && (
+                <option value="synced:rtl">Synced: {syncedRtl.filePath}</option>
+              )}
               <optgroup label="Built-in Presets">
                 {Object.entries(CIRCUIT_PRESETS).map(([k, p]) => (
                   <option key={k} value={`preset:${k}`}>
@@ -607,6 +672,18 @@ export const CircuitDesignerPage: React.FC = () => {
               )}
             </select>
 
+            <button
+              type="button"
+              onClick={() => setShowRtlDrawer((v) => !v)}
+              title="View or Edit Verilog RTL to Auto-Generate Circuit"
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded border text-xs ${
+                showRtlDrawer || (rtlSyncEnabled && Boolean(syncedRtl))
+                  ? 'border-cyan-500/50 bg-cyan-500/15 text-cyan-200'
+                  : 'border-[#263042] text-slate-200 hover:border-cyan-500/40'
+              }`}
+            >
+              <RefreshCw className="w-3 h-3" /> {rtlSyncEnabled && syncedRtl ? `RTL: ${syncedRtl.filePath}` : 'Sync RTL Code'}
+            </button>
             <button type="button" onClick={handleSaveCircuit} className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[#263042] text-xs text-slate-200 hover:border-cyan-500/40">
               <Save className="w-3.5 h-3.5" /> Save
             </button>
@@ -677,6 +754,68 @@ export const CircuitDesignerPage: React.FC = () => {
           <div className="px-3 py-1.5 bg-cyan-500/10 border-b border-cyan-500/30 text-xs text-cyan-200 flex justify-between">
             <span>{statusBanner}</span>
             <button type="button" aria-label="Dismiss status message" onClick={() => setStatusBanner(null)}>×</button>
+          </div>
+        )}
+
+        {showRtlDrawer && (
+          <div className="px-3 py-2.5 bg-[#111827] border-b border-[#263042] space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2">
+                <span className="font-semibold text-cyan-300">Live Verilog RTL -&gt; Visual Circuit</span>
+                {syncedRtl && syncedRtl.files.length > 0 && (
+                  <select
+                    aria-label="Select RTL File for Circuit"
+                    value={rtlDraftPath}
+                    onChange={(e) => {
+                      const nextPath = e.target.value;
+                      const found = syncedRtl.files.find((f) => f.path === nextPath);
+                      setRtlDraftPath(nextPath);
+                      if (found) {
+                        setRtlDraftCode(found.content);
+                        setRtlSyncEnabled(true);
+                        setSyncedRtlSource(found.path, found.content);
+                      }
+                    }}
+                    className="px-2 py-0.5 rounded bg-[#0d1117] border border-[#263042] font-mono text-[11px] text-slate-200"
+                  >
+                    {syncedRtl.files.map((f) => (
+                      <option key={f.path} value={f.path}>
+                        {f.path}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRtlSyncEnabled(true);
+                    setSyncedRtlSource(rtlDraftPath || 'design.v', rtlDraftCode);
+                    applyVerilogToCircuit(rtlDraftCode, rtlDraftPath || 'design.v');
+                  }}
+                  className="px-3 py-1 rounded bg-cyan-500 text-slate-950 font-semibold hover:bg-cyan-400"
+                >
+                  Apply Code to Circuit
+                </button>
+                <button type="button" onClick={() => setShowRtlDrawer(false)} className="text-slate-400 hover:text-white px-1">
+                  Close
+                </button>
+              </div>
+            </div>
+            <textarea
+              aria-label="Verilog RTL Circuit Source"
+              value={rtlDraftCode}
+              onChange={(e) => {
+                const next = e.target.value;
+                setRtlDraftCode(next);
+                setRtlSyncEnabled(true);
+                setSyncedRtlSource(rtlDraftPath || 'design.v', next);
+              }}
+              rows={5}
+              placeholder="Paste or edit Verilog RTL module here (e.g. assign y = a ^ b;) — Circuit updates automatically..."
+              className="w-full p-2 rounded bg-[#0d1117] border border-[#263042] font-mono text-[11px] text-slate-200 focus:outline-none focus:border-cyan-500"
+            />
           </div>
         )}
 
