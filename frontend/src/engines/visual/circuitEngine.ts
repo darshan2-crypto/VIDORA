@@ -540,10 +540,12 @@ export function runVisualCircuitSimulation(
 
 export interface TruthTableResult {
   supported: boolean;
+  mode?: 'combinational' | 'sequential';
+  note?: string;
   reason?: string;
   inputHeaders: string[];
   outputHeaders: string[];
-  rows: Array<{ inputs: LogicValue[]; outputs: string[] }>;
+  rows: Array<{ inputs: string[]; outputs: string[] }>;
 }
 
 export function generateTruthTable(nodes: CircuitNode[], edges: Edge[]): TruthTableResult {
@@ -551,46 +553,178 @@ export function generateTruthTable(nodes: CircuitNode[], edges: Edge[]): TruthTa
   if (!validation.valid) {
     return { supported: false, reason: 'Fix circuit errors before generating truth table.', inputHeaders: [], outputHeaders: [], rows: [] };
   }
-  const hasSequential = nodes.some((n) => ['DFF', 'REGISTER', 'CLOCK'].includes(n.data.componentType));
-  if (hasSequential) {
-    return {
-      supported: false,
-      reason: 'Truth table generation applies to combinational circuits (remove CLOCK/DFF/REGISTER or use Waveform Simulation for sequential behavior).',
-      inputHeaders: [],
-      outputHeaders: [],
-      rows: [],
-    };
-  }
-  const inputNodes = nodes.filter((n) => n.data.componentType === 'INPUT_SWITCH');
-  const outputNodes = nodes.filter((n) => n.data.componentType === 'LED' || n.data.componentType === 'OUTPUT_DISPLAY');
-  if (inputNodes.length === 0 || outputNodes.length === 0) {
-    return { supported: false, reason: 'Add at least one Binary Input and one LED / Output Display.', inputHeaders: [], outputHeaders: [], rows: [] };
-  }
-  if (inputNodes.length > 6) {
-    return { supported: false, reason: `Truth table capped at 6 inputs (64 rows); circuit has ${inputNodes.length}.`, inputHeaders: [], outputHeaders: [], rows: [] };
+
+  const seqNodes = nodes.filter((n) => n.data.componentType === 'DFF' || n.data.componentType === 'REGISTER');
+  const clkSwitchIds = new Set<string>();
+  for (const e of edges) {
+    const tgt = nodes.find((n) => n.id === e.target);
+    if (tgt && (tgt.data.componentType === 'DFF' || tgt.data.componentType === 'REGISTER') && (e.targetHandle || 'd') === 'clk') {
+      const src = nodes.find((n) => n.id === e.source);
+      if (src?.data.componentType === 'INPUT_SWITCH') clkSwitchIds.add(src.id);
+    }
   }
 
-  const total = 1 << inputNodes.length;
-  const rows: Array<{ inputs: LogicValue[]; outputs: string[] }> = [];
-  for (let mask = 0; mask < total; mask++) {
-    const combo: LogicValue[] = [];
-    const clonedNodes = nodes.map((n) => {
-      const idx = inputNodes.findIndex((inp) => inp.id === n.id);
-      if (idx === -1) return n;
-      const bitPos = inputNodes.length - 1 - idx;
-      const bit: LogicValue = ((mask >> bitPos) & 1) === 1 ? '1' : '0';
-      combo[idx] = bit;
-      return { ...n, data: { ...n.data, value: bit } };
-    });
-    const sim = runVisualCircuitSimulation(clonedNodes, edges, 1);
-    const outs = outputNodes.map((o) => String(sim.nodePinOutputs[o.id]?.value ?? 'x'));
-    rows.push({ inputs: combo, outputs: outs });
+  const rawSwitches = nodes.filter((n) => n.data.componentType === 'INPUT_SWITCH');
+  const inputNodes = seqNodes.length > 0 ? rawSwitches.filter((n) => !clkSwitchIds.has(n.id)) : rawSwitches;
+  let outputNodes = nodes.filter((n) => n.data.componentType === 'LED' || n.data.componentType === 'OUTPUT_DISPLAY');
+
+  // If circuit has terminal logic/seq blocks without LED/Display, still surface those outputs in truth table
+  const hasExplicitOutputs = outputNodes.length > 0;
+  if (!hasExplicitOutputs && seqNodes.length === 0) {
+    const outgoingSources = new Set(edges.map((e) => e.source));
+    outputNodes = nodes.filter(
+      (n) =>
+        !['INPUT_SWITCH', 'CLOCK', 'CONST_ZERO', 'CONST_ONE'].includes(n.data.componentType) &&
+        !outgoingSources.has(n.id),
+    );
+  }
+
+  // Case A: Combinational circuit (no DFF/REGISTER elements; an unwired idle CLOCK doesn't block truth table)
+  if (seqNodes.length === 0) {
+    if (inputNodes.length === 0 || outputNodes.length === 0) {
+      return { supported: false, reason: 'Add at least one Binary Input and one LED / Output Display.', inputHeaders: [], outputHeaders: [], rows: [] };
+    }
+    const maxBits = Math.min(inputNodes.length, 6);
+    const total = 1 << maxBits;
+    const rows: Array<{ inputs: string[]; outputs: string[] }> = [];
+    for (let mask = 0; mask < total; mask++) {
+      const combo: string[] = [];
+      const clonedNodes = nodes.map((n) => {
+        const idx = inputNodes.findIndex((inp) => inp.id === n.id);
+        if (idx === -1) return n;
+        const bit: LogicValue =
+          idx < maxBits ? (((mask >> (maxBits - 1 - idx)) & 1) === 1 ? '1' : '0') : (n.data.value === '1' ? '1' : '0');
+        combo[idx] = bit;
+        return { ...n, data: { ...n.data, value: bit } };
+      });
+      const sim = runVisualCircuitSimulation(clonedNodes, edges, 1);
+      const outs = outputNodes.map((o) => {
+        const pinOut = sim.nodePinOutputs[o.id];
+        return String(pinOut?.value ?? pinOut?.out ?? 'x');
+      });
+      rows.push({ inputs: combo, outputs: outs });
+    }
+    return {
+      supported: true,
+      mode: 'combinational',
+      note: inputNodes.length > 6 ? `Showing first 64 combinations (holding inputs 7..${inputNodes.length} constant).` : undefined,
+      inputHeaders: inputNodes.map((n) => n.data.label),
+      outputHeaders: outputNodes.map((n) => n.data.label),
+      rows,
+    };
+  }
+
+  // Case B: Sequential characteristic / state-transition table across one rising edge (CLK ↑)
+  const dffNodes = seqNodes.filter((n) => n.data.componentType === 'DFF');
+  const regNodes = seqNodes.filter((n) => n.data.componentType === 'REGISTER');
+  const regSamples = inputNodes.length <= 3 ? ['0000', '0001', '0101', '1111'] : ['0000', '0001'];
+
+  // Build input combinations (cap non-clock switches at 4 for clean <= 64-row state tables)
+  const activeInputs = inputNodes.slice(0, 4);
+  const inputCombos: string[][] = [];
+  const totalIn = 1 << activeInputs.length;
+  for (let m = 0; m < totalIn; m++) {
+    const row: string[] = [];
+    for (let i = 0; i < inputNodes.length; i++) {
+      row.push(i < activeInputs.length ? (((m >> (activeInputs.length - 1 - i)) & 1) === 1 ? '1' : '0') : (inputNodes[i].data.value === '1' ? '1' : '0'));
+    }
+    inputCombos.push(row);
+  }
+
+  // Build present-state combinations across DFFs (up to 3 DFFs full binary) & REGISTERs
+  const stateCombos: Array<{
+    stateCols: string[];
+    seqInitial: Record<string, Record<string, LogicValue>>;
+  }> = [];
+
+  if (dffNodes.length <= 3 && regNodes.length === 0) {
+    const totalSt = 1 << dffNodes.length;
+    for (let sm = 0; sm < totalSt; sm++) {
+      const cols: string[] = [];
+      const seqInitial: Record<string, Record<string, LogicValue>> = {};
+      dffNodes.forEach((d, di) => {
+        const bit: LogicValue = ((sm >> (dffNodes.length - 1 - di)) & 1) === 1 ? '1' : '0';
+        cols.push(bit);
+        seqInitial[d.id] = { q: bit, qn: bit === '1' ? '0' : '1' };
+      });
+      stateCombos.push({ stateCols: cols, seqInitial });
+    }
+  } else {
+    const sampleSource = regSamples.slice(0, regNodes.length > 0 ? regSamples.length : 2);
+    for (const sampleBus of sampleSource) {
+      const cols: string[] = [];
+      const seqInitial: Record<string, Record<string, LogicValue>> = {};
+      dffNodes.forEach((d) => {
+        const bit: LogicValue = sampleBus[3] === '1' ? '1' : '0';
+        cols.push(bit);
+        seqInitial[d.id] = { q: bit, qn: bit === '1' ? '0' : '1' };
+      });
+      regNodes.forEach((r) => {
+        cols.push(sampleBus);
+        seqInitial[r.id] = {
+          q3: (sampleBus[0] as LogicValue) || '0',
+          q2: (sampleBus[1] as LogicValue) || '0',
+          q1: (sampleBus[2] as LogicValue) || '0',
+          q0: (sampleBus[3] as LogicValue) || '0',
+        };
+      });
+      stateCombos.push({ stateCols: cols, seqInitial });
+    }
+  }
+
+  const rows: Array<{ inputs: string[]; outputs: string[] }> = [];
+  const prevClkInit: Record<string, LogicValue> = {};
+  seqNodes.forEach((sn) => {
+    prevClkInit[sn.id] = '0';
+  });
+
+  for (const inVals of inputCombos) {
+    for (const stCombo of stateCombos) {
+      if (rows.length >= 64) break;
+      const clonedNodes = nodes.map((n) => {
+        if (n.data.componentType === 'CLOCK') {
+          // Force period=2 so tick=1 evaluates as rising edge (0 -> 1)
+          return { ...n, data: { ...n.data, period: 2 } };
+        }
+        if (clkSwitchIds.has(n.id)) {
+          return { ...n, data: { ...n.data, value: '1' as LogicValue } };
+        }
+        const idx = inputNodes.findIndex((inp) => inp.id === n.id);
+        if (idx !== -1) {
+          return { ...n, data: { ...n.data, value: (inVals[idx] as LogicValue) || '0' } };
+        }
+        return n;
+      });
+
+      const sim = runVisualCircuitSimulation(clonedNodes, edges, 1, stCombo.seqInitial, prevClkInit, 1);
+      const nextStateCols = [
+        ...dffNodes.map((d) => String(sim.nodePinOutputs[d.id]?.q ?? 'x')),
+        ...regNodes.map((r) => [3, 2, 1, 0].map((i) => String(sim.nodePinOutputs[r.id]?.[`q${i}`] ?? '0')).join('')),
+      ];
+      const extOutCols = outputNodes.map((o) => String(sim.nodePinOutputs[o.id]?.value ?? 'x'));
+      rows.push({
+        inputs: ['↑', ...inVals, ...stCombo.stateCols],
+        outputs: [...nextStateCols, ...extOutCols],
+      });
+    }
+    if (rows.length >= 64) break;
   }
 
   return {
     supported: true,
-    inputHeaders: inputNodes.map((n) => n.data.label),
-    outputHeaders: outputNodes.map((n) => n.data.label),
+    mode: 'sequential',
+    note: `Sequential state-transition truth table across rising clock edge (CLK ↑)${inputNodes.length > 4 || regNodes.length > 0 ? '; sampled states shown (max 64 rows).' : '.'}`,
+    inputHeaders: [
+      'CLK',
+      ...inputNodes.map((n) => n.data.label),
+      ...dffNodes.map((d) => `${d.data.label}(t)`),
+      ...regNodes.map((r) => `${r.data.label}(t)`),
+    ],
+    outputHeaders: [
+      ...dffNodes.map((d) => `${d.data.label}(t+1)`),
+      ...regNodes.map((r) => `${r.data.label}(t+1)`),
+      ...outputNodes.map((o) => o.data.label),
+    ],
     rows,
   };
 }

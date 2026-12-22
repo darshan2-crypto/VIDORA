@@ -94,6 +94,8 @@ test.describe('VIDORA Full-Stack End-to-End Integration', () => {
 
     await page.getByLabel('Load Preset or Saved Circuit').selectOption('preset:dff_clock');
     await expect(page.getByText('DFF1')).toBeVisible();
+    await page.getByRole('button', { name: /Truth Table/i }).first().click();
+    await expect(page.getByRole('columnheader', { name: /DFF1\(t\+1\)/i })).toBeVisible();
     await page.getByRole('button', { name: /Step Tick/i }).click();
     await page.getByRole('button', { name: /Step Tick/i }).click();
 

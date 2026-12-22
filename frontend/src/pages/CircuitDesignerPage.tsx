@@ -982,34 +982,41 @@ export const CircuitDesignerPage: React.FC = () => {
                 {bottomTab === 'waveform' && <WaveformViewer waveform={waveform} heightClass="h-full" />}
 
                 {bottomTab === 'truthtable' && (
-                  <div className="p-3 text-xs">
+                  <div className="p-3 text-xs space-y-2">
                     {!truthTable.supported ? (
                       <div className="text-amber-300">{truthTable.reason}</div>
                     ) : (
-                      <table className="w-full max-w-2xl border-collapse font-mono text-xs">
-                        <thead>
-                          <tr className="bg-[#111827] border-b border-[#263042]">
-                            {truthTable.inputHeaders.map((h) => (
-                              <th key={h} className="px-3 py-1.5 text-left text-cyan-300">{h}</th>
-                            ))}
-                            {truthTable.outputHeaders.map((h) => (
-                              <th key={h} className="px-3 py-1.5 text-left text-emerald-300 border-l border-[#263042]">{h}</th>
-                            ))}
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {truthTable.rows.map((row, idx) => (
-                            <tr key={idx} className="border-b border-[#1c2432] hover:bg-[#161b22]">
-                              {row.inputs.map((v, i) => (
-                                <td key={i} className="px-3 py-1 text-slate-200">{v}</td>
+                      <>
+                        {truthTable.note && (
+                          <div className="px-2.5 py-1 rounded bg-cyan-500/10 border border-cyan-500/30 text-[11px] font-mono text-cyan-200 inline-block">
+                            {truthTable.note}
+                          </div>
+                        )}
+                        <table className="w-full max-w-3xl border-collapse font-mono text-xs">
+                          <thead>
+                            <tr className="bg-[#111827] border-b border-[#263042]">
+                              {truthTable.inputHeaders.map((h) => (
+                                <th key={h} className="px-3 py-1.5 text-left text-cyan-300">{h}</th>
                               ))}
-                              {row.outputs.map((v, i) => (
-                                <td key={i} className="px-3 py-1 text-emerald-300 border-l border-[#263042]">{v.toUpperCase()}</td>
+                              {truthTable.outputHeaders.map((h) => (
+                                <th key={h} className="px-3 py-1.5 text-left text-emerald-300 border-l border-[#263042]">{h}</th>
                               ))}
                             </tr>
-                          ))}
-                        </tbody>
-                      </table>
+                          </thead>
+                          <tbody>
+                            {truthTable.rows.map((row, idx) => (
+                              <tr key={idx} className="border-b border-[#1c2432] hover:bg-[#161b22]">
+                                {row.inputs.map((v, i) => (
+                                  <td key={i} className="px-3 py-1 text-slate-200">{v}</td>
+                                ))}
+                                {row.outputs.map((v, i) => (
+                                  <td key={i} className="px-3 py-1 text-emerald-300 border-l border-[#263042]">{v.toUpperCase()}</td>
+                                ))}
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </>
                     )}
                   </div>
                 )}

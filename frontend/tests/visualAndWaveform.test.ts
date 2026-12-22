@@ -290,4 +290,41 @@ describe('Dynamic Verilog-to-Circuit and Verilog-to-FSM Engines', () => {
     const combOnly = parseVerilogToFsm('module and2(input wire a, b, output wire y); assign y = a & b; endmodule');
     expect(combOnly.isFsm).toBe(false);
   });
+
+  it('generates characteristic state-transition truth tables for sequential circuits (DFF and counter4)', () => {
+    const seqNodes: CircuitNode[] = [
+      { id: 'clk', type: 'circuitNode', position: { x: 0, y: 0 }, data: { label: 'CLK', componentType: 'CLOCK', period: 2 } },
+      { id: 'd', type: 'circuitNode', position: { x: 0, y: 50 }, data: { label: 'D_IN', componentType: 'INPUT_SWITCH', value: '0' } },
+      { id: 'rst', type: 'circuitNode', position: { x: 0, y: 100 }, data: { label: 'RST', componentType: 'INPUT_SWITCH', value: '0' } },
+      { id: 'dff', type: 'circuitNode', position: { x: 120, y: 50 }, data: { label: 'DFF1', componentType: 'DFF' } },
+      { id: 'led', type: 'circuitNode', position: { x: 240, y: 50 }, data: { label: 'Q', componentType: 'LED' } },
+    ];
+    const seqEdges: Edge[] = [
+      { id: 'e1', source: 'clk', sourceHandle: 'out', target: 'dff', targetHandle: 'clk' },
+      { id: 'e2', source: 'd', sourceHandle: 'out', target: 'dff', targetHandle: 'd' },
+      { id: 'e3', source: 'rst', sourceHandle: 'out', target: 'dff', targetHandle: 'rst' },
+      { id: 'e4', source: 'dff', sourceHandle: 'q', target: 'led', targetHandle: 'in' },
+    ];
+
+    const ttDff = generateTruthTable(seqNodes, seqEdges);
+    expect(ttDff.supported).toBe(true);
+    expect(ttDff.mode).toBe('sequential');
+    expect(ttDff.inputHeaders).toEqual(['CLK', 'D_IN', 'RST', 'DFF1(t)']);
+    expect(ttDff.outputHeaders).toEqual(['DFF1(t+1)', 'Q']);
+    expect(ttDff.rows).toHaveLength(8);
+    // D=1, RST=0, Q(t)=0 -> Q(t+1)=1
+    const setRow = ttDff.rows.find((r) => r.inputs[1] === '1' && r.inputs[2] === '0' && r.inputs[3] === '0');
+    expect(setRow?.outputs[0]).toBe('1');
+    // D=1, RST=1 -> reset clears Q(t+1)=0
+    const rstRow = ttDff.rows.find((r) => r.inputs[1] === '1' && r.inputs[2] === '1');
+    expect(rstRow?.outputs[0]).toBe('0');
+
+    const counterCircuit = parseVerilogToCircuit(
+      'module counter4(input wire clk, rst_n, en, output reg [3:0] count); always @(posedge clk) if (!rst_n) count <= 0; else if (en) count <= count + 1; endmodule',
+    );
+    const ttCounter = generateTruthTable(counterCircuit.nodes, counterCircuit.edges);
+    expect(ttCounter.supported).toBe(true);
+    expect(ttCounter.mode).toBe('sequential');
+    expect(ttCounter.rows.length).toBeGreaterThanOrEqual(4);
+  });
 });
