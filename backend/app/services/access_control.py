@@ -15,9 +15,11 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import os
 import re
 import secrets
 import socket
+import subprocess
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -52,6 +54,49 @@ def _tunnel_restart_file_path() -> Path:
 
 def _tunnel_log_file_path() -> Path:
     return get_settings().repo_root / "logs" / "cloudflared-tunnel.log"
+
+
+def _tunnel_pid_file_path() -> Path:
+    return get_settings().repo_root / ".vidora.tunnel.pid"
+
+
+def _is_pid_running(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _ensure_local_tunnel_daemon_started() -> None:
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    if not get_settings().remote_access_gate_enabled:
+        return
+    pid_file = _tunnel_pid_file_path()
+    try:
+        if pid_file.exists():
+            pid = int((pid_file.read_text(encoding="utf-8") or "0").strip())
+            if _is_pid_running(pid):
+                return
+    except Exception:
+        pass
+
+    script = get_settings().repo_root / "scripts" / "start_cloudflare_tunnel.ps1"
+    if not script.is_file():
+        return
+    if os.name == "nt":
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+        subprocess.Popen(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), "-TunnelOnly"],
+            cwd=str(get_settings().repo_root),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
+        )
 
 
 def _default_state() -> Dict[str, Any]:
@@ -145,6 +190,7 @@ def request_tunnel_restart(conn: HTTPConnection) -> Dict[str, Any]:
             pub.unlink(missing_ok=True)
         flag = _tunnel_restart_file_path()
         flag.write_text(_now_iso(), encoding="utf-8")
+    _ensure_local_tunnel_daemon_started()
     return get_access_status(conn)
 
 
@@ -251,7 +297,19 @@ def classify_connection(conn: HTTPConnection) -> Dict[str, Any]:
         }
 
     if not is_local_host:
-        if host_only.endswith((".trycloudflare.com", ".cfargotunnel.com", ".hf.space", ".lhr.life", ".localhost.run")):
+        if host_only.endswith(
+            (
+                ".trycloudflare.com",
+                ".cfargotunnel.com",
+                ".hf.space",
+                ".lhr.life",
+                ".localhost.run",
+                ".pinggy.link",
+                ".pinggy-free.link",
+                ".pinggy.net",
+                ".pinggy.io",
+            )
+        ):
             kind = "Public HTTPS Tunnel"
         elif host_only.endswith(".ts.net"):
             kind = "Tailscale VPN"

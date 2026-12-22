@@ -22,7 +22,7 @@ class Settings(BaseSettings):
         r"^https?://(localhost|127\.0\.0\.1|"
         r"100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}|"
         r"(?:[a-zA-Z0-9-]+\.)+ts\.net)(:\d+)?$|"
-        r"^https://(?:[a-zA-Z0-9-]+\.)+(?:trycloudflare\.com|hf\.space|lhr\.life)$"
+        r"^https://(?:[a-zA-Z0-9-]+\.)+(?:trycloudflare\.com|hf\.space|lhr\.life|pinggy(?:-free)?\.(?:link|net|io))$"
     )
     remote_access_gate_enabled: bool = True
     serve_frontend_dist: bool = False

@@ -2,7 +2,8 @@ param(
     [int]$Port = 5174,
     [switch]$RequireAuth,
     [switch]$DevServer,
-    [ValidateSet("auto", "cloudflare", "openssh")]
+    [switch]$TunnelOnly,
+    [ValidateSet("auto", "cloudflare", "pinggy", "localhostrun")]
     [string]$Provider = "auto"
 )
 
@@ -36,33 +37,51 @@ if ($RequireAuth) {
     $env:ALLOW_LOCAL_DEV_MODE = "false"
 }
 
-Write-Host "[1/2] Preparing VIDORA backend (127.0.0.1:8001) & frontend (0.0.0.0:$Port)..." -ForegroundColor Cyan
-
-# Stop any prior local-dev instance before launching public hardened mode
-& (Join-Path $PSScriptRoot "stop_vidora_team.ps1") | Out-Null
-& (Join-Path $PSScriptRoot "start_vidora_team.ps1") -PublicMode -PreviewMode:(-not $DevServer) -PreferredFrontendPort $Port
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+if (-not $TunnelOnly) {
+    Write-Host "[1/2] Preparing VIDORA backend (127.0.0.1:8001) & frontend (0.0.0.0:$Port)..." -ForegroundColor Cyan
+    & (Join-Path $PSScriptRoot "stop_vidora_team.ps1") | Out-Null
+    & (Join-Path $PSScriptRoot "start_vidora_team.ps1") -PublicMode -PreviewMode:(-not $DevServer) -PreferredFrontendPort $Port
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
 
 Write-Host ""
-Write-Host "[2/2] Starting Auto-Healing Cloudflare Tunnel (HTTP/2) -> http://127.0.0.1:$Port ..." -ForegroundColor Green
-Write-Host "      Backend 127.0.0.1:8001 & SQLite DB stay unexposed behind Vite reverse proxy." -ForegroundColor DarkGray
+Write-Host "[2/2] Starting Auto-Healing Public HTTPS Tunnel -> http://127.0.0.1:$Port ..." -ForegroundColor Green
 Write-Host "      Main Owner retains control at http://localhost:$Port/dashboard" -ForegroundColor Cyan
-Write-Host "      Automatically recovers if Wi-Fi changes or Cloudflare expires the quick tunnel." -ForegroundColor DarkGray
-Write-Host "      Press Ctrl+C in this window to close the public tunnel." -ForegroundColor Yellow
 Write-Host ""
 
 $pubUrlFile = Join-Path $RepoRoot ".vidora.public_url"
 $restartFlag = Join-Path $RepoRoot ".vidora.tunnel_restart"
+$pidFile = Join-Path $RepoRoot ".vidora.tunnel.pid"
 $logDir = Join-Path $RepoRoot "logs"
 if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
 $tunnelLog = Join-Path $logDir "cloudflared-tunnel.log"
 $sshOutLog = Join-Path $logDir "openssh-tunnel.out.log"
 $sshErrLog = Join-Path $logDir "openssh-tunnel.err.log"
+$sshKey = Join-Path $logDir "vidora_tunnel_ed25519"
+if ($sshExe -and -not (Test-Path $sshKey)) {
+    & ssh-keygen -t ed25519 -N '""' -f $sshKey -q 2>$null
+}
 
+Set-Content -Path $pidFile -Value $PID -Encoding ascii -NoNewline
+
+$modeOrder = @()
+switch ($Provider) {
+    "cloudflare" { if ($cfExe) { $modeOrder = @("cloudflare") } }
+    "pinggy" { if ($sshExe) { $modeOrder = @("pinggy") } }
+    "localhostrun" { if ($sshExe) { $modeOrder = @("localhostrun") } }
+    default {
+        if ($cfExe) { $modeOrder += "cloudflare" }
+        if ($sshExe) { $modeOrder += @("pinggy", "localhostrun") }
+    }
+}
+$modeIdx = 0
 $activeProc = $null
-$useOpenSshFallback = ($Provider -eq "openssh") -or (-not $cfExe)
+
 try {
     while ($true) {
+        if ($modeOrder.Count -eq 0) { break }
+        $currentMode = $modeOrder[$modeIdx % $modeOrder.Count]
+
         if (Test-Path $pubUrlFile) { Remove-Item $pubUrlFile -Force -ErrorAction SilentlyContinue }
         if (Test-Path $restartFlag) { Remove-Item $restartFlag -Force -ErrorAction SilentlyContinue }
         if (Test-Path $tunnelLog) { Remove-Item $tunnelLog -Force -ErrorAction SilentlyContinue }
@@ -71,10 +90,55 @@ try {
 
         $captured = $false
         $needsRestart = $false
+        $startedAt = Get-Date
 
-        if ($useOpenSshFallback -and $sshExe) {
-            Write-Host "[Tunnel] Using Open-Source OpenSSH reverse tunnel (localhost.run)..." -ForegroundColor Cyan
+        if ($currentMode -eq "pinggy") {
+            Write-Host "[Tunnel] Connecting OpenSSH HTTPS tunnel via Pinggy (port 443)..." -ForegroundColor Cyan
             $activeProc = Start-Process -FilePath $sshExe -ArgumentList @(
+                "-p", "443",
+                "-i", $sshKey,
+                "-o", "StrictHostKeyChecking=no",
+                "-o", "ConnectTimeout=10",
+                "-o", "ServerAliveInterval=20",
+                "-R0:127.0.0.1:$Port",
+                "a.pinggy.io"
+            ) -RedirectStandardOutput $sshOutLog -RedirectStandardError $sshErrLog -PassThru -NoNewWindow
+
+            while (-not $activeProc.HasExited) {
+                if (Test-Path $restartFlag) {
+                    Write-Host "[Tunnel] Owner requested new public HTTPS link; rotating tunnel..." -ForegroundColor Yellow
+                    $needsRestart = $true
+                    break
+                }
+                # Free Pinggy tunnels expire after 60 min; rotate cleanly at 50 min
+                if (((Get-Date) - $startedAt).TotalMinutes -ge 50) {
+                    Write-Host "[Tunnel] Refreshing Pinggy tunnel before 60-minute rotation..." -ForegroundColor Yellow
+                    $needsRestart = $true
+                    break
+                }
+                if (-not $captured -and (Test-Path $sshOutLog)) {
+                    $rawPg = Get-Content $sshOutLog -Raw -ErrorAction SilentlyContinue
+                    if ($rawPg) {
+                        $pgMatches = [regex]::Matches($rawPg, "https://[a-zA-Z0-9.-]+\.pinggy(?:-free)?\.(?:link|net|io)")
+                        foreach ($m in $pgMatches) {
+                            if ($m.Value -ne "https://dashboard.pinggy.io" -and $m.Value -ne "https://pinggy.io") {
+                                $pubUrl = $m.Value
+                                Set-Content -Path $pubUrlFile -Value $pubUrl -Encoding ascii -NoNewline
+                                $captured = $true
+                                Write-Host "PUBLIC HTTPS URL: $pubUrl" -ForegroundColor Green
+                                break
+                            }
+                        }
+                    }
+                }
+                Start-Sleep -Milliseconds 500
+            }
+            if (-not $captured -and $modeOrder.Count -gt 1) { $modeIdx++ }
+        }
+        elseif ($currentMode -eq "localhostrun") {
+            Write-Host "[Tunnel] Connecting OpenSSH HTTPS tunnel via localhost.run..." -ForegroundColor Cyan
+            $activeProc = Start-Process -FilePath $sshExe -ArgumentList @(
+                "-i", $sshKey,
                 "-o", "StrictHostKeyChecking=no",
                 "-o", "ConnectTimeout=10",
                 "-o", "ServerAliveInterval=15",
@@ -85,28 +149,30 @@ try {
 
             while (-not $activeProc.HasExited) {
                 if (Test-Path $restartFlag) {
-                    Write-Host "[Tunnel] Owner requested new public HTTPS link; rotating tunnel..." -ForegroundColor Yellow
                     $needsRestart = $true
                     break
                 }
                 if (Test-Path $sshOutLog) {
                     $rawSsh = Get-Content $sshOutLog -Raw -ErrorAction SilentlyContinue
-                    if (-not $captured -and $rawSsh -match "(https://[a-zA-Z0-9.-]+\.(?:lhr\.life|localhost\.run))") {
-                        $pubUrl = $Matches[1]
-                        if ($pubUrl -ne "https://admin.localhost.run") {
-                            Set-Content -Path $pubUrlFile -Value $pubUrl -Encoding ascii -NoNewline
-                            $captured = $true
-                            Write-Host "============================================================" -ForegroundColor Green
-                            Write-Host "  PUBLIC HTTPS URL: $pubUrl" -ForegroundColor White
-                            Write-Host "  OWNER DASHBOARD:  http://localhost:$Port/dashboard" -ForegroundColor Cyan
-                            Write-Host "============================================================" -ForegroundColor Green
+                    $urlMatches = [regex]::Matches($rawSsh, "https://[a-zA-Z0-9.-]+\.(?:lhr\.life|localhost\.run)")
+                    foreach ($m in $urlMatches) {
+                        if ($m.Value -ne "https://admin.localhost.run") {
+                            $latestUrl = $m.Value
+                            $curSaved = if (Test-Path $pubUrlFile) { (Get-Content $pubUrlFile -Raw -ErrorAction SilentlyContinue).Trim() } else { "" }
+                            if ($latestUrl -ne $curSaved) {
+                                Set-Content -Path $pubUrlFile -Value $latestUrl -Encoding ascii -NoNewline
+                                $captured = $true
+                                Write-Host "PUBLIC HTTPS URL: $latestUrl" -ForegroundColor Green
+                            }
                         }
                     }
                 }
                 Start-Sleep -Milliseconds 500
             }
-            if ($Provider -eq "auto" -and $cfExe -and -not $captured) { $useOpenSshFallback = $false }
-        } else {
+            if (-not $captured -and $modeOrder.Count -gt 1) { $modeIdx++ }
+        }
+        else {
+            Write-Host "[Tunnel] Trying Cloudflare Quick Tunnel (HTTP/2)..." -ForegroundColor Cyan
             $activeProc = Start-Process -FilePath $cfExe -ArgumentList @(
                 "tunnel",
                 "--url", "http://127.0.0.1:$Port",
@@ -127,36 +193,35 @@ try {
                         $pubUrl = $Matches[1]
                         Set-Content -Path $pubUrlFile -Value $pubUrl -Encoding ascii -NoNewline
                         $captured = $true
-                        Write-Host "============================================================" -ForegroundColor Green
-                        Write-Host "  PUBLIC HTTPS URL: $pubUrl" -ForegroundColor White
-                        Write-Host "  OWNER DASHBOARD:  http://localhost:$Port/dashboard" -ForegroundColor Cyan
-                        Write-Host "============================================================" -ForegroundColor Green
+                        Write-Host "PUBLIC HTTPS URL: $pubUrl" -ForegroundColor Green
                     }
-                    if ($Provider -eq "auto" -and $sshExe -and ($rawLog -match "failed to request quick Tunnel" -or $rawLog -match "wsarecv: An existing connection was forcibly closed")) {
-                        Write-Host "[Tunnel] Cloudflare Quick Tunnel blocked on current network; switching to OpenSSH (localhost.run)..." -ForegroundColor Yellow
-                        $useOpenSshFallback = $true
+                    if ($modeOrder.Count -gt 1 -and ($rawLog -match "failed to request quick Tunnel" -or $rawLog -match "wsarecv: An existing connection was forcibly closed")) {
+                        Write-Host "[Tunnel] Cloudflare blocked on this network; switching to Pinggy (port 443)..." -ForegroundColor Yellow
+                        $modeIdx++
                         $needsRestart = $true
                         break
                     }
                     if ($rawLog -match "Unauthorized:\s*Tunnel not found" -or ($rawLog | Select-String -Pattern "Retrying connection in up to 32s" -AllMatches).Matches.Count -ge 2) {
-                        Write-Host "[Tunnel] Quick tunnel expired or unreachable after network switch; regenerating URL..." -ForegroundColor Yellow
+                        Write-Host "[Tunnel] Quick tunnel expired or unreachable; regenerating URL..." -ForegroundColor Yellow
                         $needsRestart = $true
                         break
                     }
                 }
                 Start-Sleep -Milliseconds 500
             }
+            if (-not $captured -and -not $needsRestart -and $modeOrder.Count -gt 1) { $modeIdx++ }
         }
 
         if ($activeProc -and -not $activeProc.HasExited) {
             Stop-Process -Id $activeProc.Id -Force -ErrorAction SilentlyContinue
         }
         if (Test-Path $pubUrlFile) { Remove-Item $pubUrlFile -Force -ErrorAction SilentlyContinue }
-        Start-Sleep -Seconds $(if ($needsRestart) { 2 } else { 4 })
+        Start-Sleep -Seconds $(if ($needsRestart) { 1 } else { 3 })
     }
 } finally {
     if ($activeProc -and -not $activeProc.HasExited) {
         Stop-Process -Id $activeProc.Id -Force -ErrorAction SilentlyContinue
     }
     if (Test-Path $pubUrlFile) { Remove-Item $pubUrlFile -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $pidFile) { Remove-Item $pidFile -Force -ErrorAction SilentlyContinue }
 }

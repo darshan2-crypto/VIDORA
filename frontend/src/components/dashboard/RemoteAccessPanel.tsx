@@ -29,7 +29,10 @@ export const RemoteAccessPanel: React.FC = () => {
     if (!silent) setLoading(true);
     try {
       const next = await api.getAccessStatus?.();
-      if (next) setStatus(next);
+      if (next) {
+        setStatus(next);
+        setFeedback((prev) => (next.publicUrl && prev?.includes('Generating a fresh') ? null : prev));
+      }
       setError(null);
     } catch (err) {
       if (!silent) setError(err instanceof Error ? err.message : 'Failed to load access control status');
@@ -148,7 +151,7 @@ export const RemoteAccessPanel: React.FC = () => {
     try {
       const res = await api.restartPublicTunnel();
       setStatus(res);
-      setFeedback('Generating a fresh Cloudflare HTTPS link (takes ~4 seconds)...');
+      setFeedback('Generating a fresh public HTTPS link (takes ~4-8 seconds)...');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to request tunnel reconnect');
     } finally {
@@ -245,7 +248,7 @@ export const RemoteAccessPanel: React.FC = () => {
                 type="button"
                 disabled={busy}
                 onClick={handleRestartTunnel}
-                title="Generate a fresh Cloudflare HTTPS link if external laptops cannot connect"
+                title="Generate a fresh public HTTPS link if external devices cannot connect"
                 className="px-2 py-0.5 rounded border border-[#263042] bg-[#111827] text-[10px] text-cyan-300 hover:border-cyan-500/40 disabled:opacity-50"
               >
                 New Link
@@ -269,8 +272,8 @@ export const RemoteAccessPanel: React.FC = () => {
           ) : (
             <p className="text-[11px] text-slate-400">
               {status.tunnelRestarting
-                ? 'Connecting a fresh Cloudflare HTTPS tunnel — URL will appear here automatically in a few seconds.'
-                : 'Click "New Link" above or run start-vidora-public.bat to generate your encrypted https://*.trycloudflare.com link.'}
+                ? 'Connecting a fresh public HTTPS tunnel — share link will appear here automatically in a few seconds.'
+                : 'Click "New Link" above or run start-vidora-public.bat to generate an encrypted public HTTPS share link.'}
             </p>
           )}
           {status.lanUrls && status.lanUrls.length > 0 && (

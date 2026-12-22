@@ -26,6 +26,8 @@ const sharedNetworkConfig = {
     '.lhr.life',
     '.localhost.run',
     '.pinggy.link',
+    '.pinggy-free.link',
+    '.pinggy.net',
     '.pinggy.io',
     '.hf.space',
     '.onrender.com',
