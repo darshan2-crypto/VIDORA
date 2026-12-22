@@ -20,9 +20,18 @@ test.describe('VIDORA Full-Stack End-to-End Integration', () => {
 
     const ephemeralProjName = `E2E_Counter_${Date.now().toString(36)}`;
 
-    // 1. Landing Page & Dashboard
+    // 1. Landing Page 3D Stage & Dashboard
     await page.goto('/');
     await expect(page.getByRole('heading', { name: 'VIDORA', level: 1 })).toBeVisible();
+    const chipCanvas = page.locator('[data-testid="landing-3d-chip-stage"] canvas');
+    await expect(chipCanvas).toBeVisible();
+    const chipBox = await chipCanvas.boundingBox();
+    expect(chipBox && chipBox.width > 200 && chipBox.height > 150).toBeTruthy();
+    await page.getByRole('button', { name: 'Explode Cores' }).click();
+    await page.getByRole('button', { name: /Full RTL \+ VCD Waveform/i }).click();
+    await expect(page.getByText(/module counter4/i)).toBeVisible();
+    await page.getByRole('button', { name: /3D Silicon Chip \+ Live Trace/i }).click();
+    await expect(chipCanvas).toBeVisible();
     await page.getByRole('link', { name: 'Dashboard' }).first().click();
     await expect(page).toHaveURL(/\/dashboard/);
 

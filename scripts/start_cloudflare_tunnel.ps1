@@ -154,15 +154,18 @@ try {
                 }
                 if (Test-Path $sshOutLog) {
                     $rawSsh = Get-Content $sshOutLog -Raw -ErrorAction SilentlyContinue
-                    $urlMatches = [regex]::Matches($rawSsh, "https://[a-zA-Z0-9.-]+\.(?:lhr\.life|localhost\.run)")
-                    foreach ($m in $urlMatches) {
-                        if ($m.Value -ne "https://admin.localhost.run") {
-                            $latestUrl = $m.Value
-                            $curSaved = if (Test-Path $pubUrlFile) { (Get-Content $pubUrlFile -Raw -ErrorAction SilentlyContinue).Trim() } else { "" }
-                            if ($latestUrl -ne $curSaved) {
-                                Set-Content -Path $pubUrlFile -Value $latestUrl -Encoding ascii -NoNewline
-                                $captured = $true
-                                Write-Host "PUBLIC HTTPS URL: $latestUrl" -ForegroundColor Green
+                    if ($rawSsh) {
+                        $urlMatches = [regex]::Matches($rawSsh, "https://[a-zA-Z0-9.-]+\.(?:lhr\.life|localhost\.run)")
+                        foreach ($m in $urlMatches) {
+                            if ($m.Value -ne "https://admin.localhost.run") {
+                                $latestUrl = $m.Value
+                                $curRaw = if (Test-Path $pubUrlFile) { Get-Content $pubUrlFile -Raw -ErrorAction SilentlyContinue } else { "" }
+                                $curSaved = if ($curRaw) { $curRaw.Trim() } else { "" }
+                                if ($latestUrl -ne $curSaved) {
+                                    Set-Content -Path $pubUrlFile -Value $latestUrl -Encoding ascii -NoNewline
+                                    $captured = $true
+                                    Write-Host "PUBLIC HTTPS URL: $latestUrl" -ForegroundColor Green
+                                }
                             }
                         }
                     }
@@ -189,22 +192,24 @@ try {
                 }
                 if (Test-Path $tunnelLog) {
                     $rawLog = Get-Content $tunnelLog -Raw -ErrorAction SilentlyContinue
-                    if (-not $captured -and $rawLog -match "(https://[a-zA-Z0-9-]+\.trycloudflare\.com)") {
-                        $pubUrl = $Matches[1]
-                        Set-Content -Path $pubUrlFile -Value $pubUrl -Encoding ascii -NoNewline
-                        $captured = $true
-                        Write-Host "PUBLIC HTTPS URL: $pubUrl" -ForegroundColor Green
-                    }
-                    if ($modeOrder.Count -gt 1 -and ($rawLog -match "failed to request quick Tunnel" -or $rawLog -match "wsarecv: An existing connection was forcibly closed")) {
-                        Write-Host "[Tunnel] Cloudflare blocked on this network; switching to Pinggy (port 443)..." -ForegroundColor Yellow
-                        $modeIdx++
-                        $needsRestart = $true
-                        break
-                    }
-                    if ($rawLog -match "Unauthorized:\s*Tunnel not found" -or ($rawLog | Select-String -Pattern "Retrying connection in up to 32s" -AllMatches).Matches.Count -ge 2) {
-                        Write-Host "[Tunnel] Quick tunnel expired or unreachable; regenerating URL..." -ForegroundColor Yellow
-                        $needsRestart = $true
-                        break
+                    if ($rawLog) {
+                        if (-not $captured -and $rawLog -match "(https://[a-zA-Z0-9-]+\.trycloudflare\.com)") {
+                            $pubUrl = $Matches[1]
+                            Set-Content -Path $pubUrlFile -Value $pubUrl -Encoding ascii -NoNewline
+                            $captured = $true
+                            Write-Host "PUBLIC HTTPS URL: $pubUrl" -ForegroundColor Green
+                        }
+                        if ($modeOrder.Count -gt 1 -and ($rawLog -match "failed to request quick Tunnel" -or $rawLog -match "wsarecv: An existing connection was forcibly closed")) {
+                            Write-Host "[Tunnel] Cloudflare blocked on this network; switching to Pinggy (port 443)..." -ForegroundColor Yellow
+                            $modeIdx++
+                            $needsRestart = $true
+                            break
+                        }
+                        if ($rawLog -match "Unauthorized:\s*Tunnel not found" -or ($rawLog | Select-String -Pattern "Retrying connection in up to 32s" -AllMatches).Matches.Count -ge 2) {
+                            Write-Host "[Tunnel] Quick tunnel expired or unreachable; regenerating URL..." -ForegroundColor Yellow
+                            $needsRestart = $true
+                            break
+                        }
                     }
                 }
                 Start-Sleep -Milliseconds 500
