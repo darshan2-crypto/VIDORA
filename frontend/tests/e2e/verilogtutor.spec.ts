@@ -69,10 +69,13 @@ test.describe('VIDORA Full-Stack End-to-End Integration', () => {
     await page.getByRole('button', { name: /Auto-Fix/i }).click();
     await expect(page.getByText(/AI Assistant/i)).toBeVisible({ timeout: 10_000 });
 
-    // 4. Visual Circuit Designer: Auto-synced from active RTL + dynamic RTL edit + Preset Truth Table + DFF
+    // 4. Visual Circuit Designer: Auto-synced counter4 + 4-bit incrementer truth table + dynamic RTL edit + Preset Truth Table + DFF
     await page.getByRole('link', { name: 'Circuit Designer' }).first().click();
     await expect(page).toHaveURL(/\/circuit/);
     await expect(page.getByText(/Synced Circuit from 'counter4\.v'/i)).toBeVisible({ timeout: 10_000 });
+    await page.getByRole('button', { name: /Truth Table/i }).first().click();
+    await expect(page.getByRole('cell', { name: '0010' }).first()).toBeVisible();
+    await expect(page.getByRole('cell', { name: '0110' }).first()).toBeVisible();
     await page.getByTitle(/View or Edit Verilog RTL to Auto-Generate Circuit/i).click();
     await page.getByLabel('Verilog RTL Circuit Source').fill(
       'module custom_nand(input wire a, b, output wire out_nand); assign out_nand = ~(a & b); endmodule',

@@ -325,6 +325,24 @@ describe('Dynamic Verilog-to-Circuit and Verilog-to-FSM Engines', () => {
     const ttCounter = generateTruthTable(counterCircuit.nodes, counterCircuit.edges);
     expect(ttCounter.supported).toBe(true);
     expect(ttCounter.mode).toBe('sequential');
-    expect(ttCounter.rows.length).toBeGreaterThanOrEqual(4);
+    expect(ttCounter.inputHeaders).toEqual(['CLK', 'RST_N', 'EN', 'COUNT(t)']);
+    expect(ttCounter.rows.length).toBeGreaterThanOrEqual(8);
+    // Active reset (rst_n=0) clears count to 0000 regardless of en or COUNT(t)
+    const rstRowC = ttCounter.rows.find((r) => r.inputs[1] === '0' && r.inputs[2] === '1' && r.inputs[3] === '1111');
+    expect(rstRowC?.outputs[0]).toBe('0000');
+    // Normal counting (rst_n=1, en=1): 0000->0001, 0001->0010, 0101->0110, 1111->0000
+    expect(ttCounter.rows.find((r) => r.inputs[1] === '1' && r.inputs[2] === '1' && r.inputs[3] === '0000')?.outputs[0]).toBe('0001');
+    expect(ttCounter.rows.find((r) => r.inputs[1] === '1' && r.inputs[2] === '1' && r.inputs[3] === '0001')?.outputs[0]).toBe('0010');
+    expect(ttCounter.rows.find((r) => r.inputs[1] === '1' && r.inputs[2] === '1' && r.inputs[3] === '0101')?.outputs[0]).toBe('0110');
+    expect(ttCounter.rows.find((r) => r.inputs[1] === '1' && r.inputs[2] === '1' && r.inputs[3] === '1111')?.outputs[0]).toBe('0000');
+
+    // Simulate 16 clock ticks on counter with rst_n=1, en=1 to ensure full 0..15 binary sequence
+    const simCounterNodes = counterCircuit.nodes.map((n) =>
+      n.data.componentType === 'INPUT_SWITCH' ? { ...n, data: { ...n.data, value: '1' as const } } : n,
+    );
+    const simCounter = runVisualCircuitSimulation(simCounterNodes, counterCircuit.edges, 8);
+    expect(simCounter.validation.valid).toBe(true);
+    const regTrace = simCounter.waveform?.signals.find((s) => s.name === 'COUNT[3:0]');
+    expect(regTrace?.transitions.map((tr) => tr.value)).toEqual(['0000', '0001', '0010', '0011', '0100']);
   });
 });

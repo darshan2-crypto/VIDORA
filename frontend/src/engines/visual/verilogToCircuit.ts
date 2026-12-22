@@ -622,33 +622,97 @@ export function parseVerilogToCircuit(verilogCode: string): ParsedCircuitResult 
         // Multi-bit sequential output (e.g. counter4, shift_reg4, fsm state) -> 4-Bit REGISTER
         const enMatch = blkBody.match(/else\s+if\s*\(\s*([a-zA-Z_]\w*)\s*\)/);
         const enPin = enMatch ? getOrCreateInput(enMatch[1]) : getConstPin('1');
-        const shiftMatch = primaryRhs.match(/^\{\s*\w+\[[^\]]+\]\s*,\s*([a-zA-Z_]\w*)\s*\}$/);
-        const layer = Math.max(clkPin.layer, rstPin?.layer ?? 0, enPin.layer) + 2;
+        const shiftLeftMatch = primaryRhs.match(/^\{\s*\w+\[[^\]]+\]\s*,\s*([a-zA-Z_]\w*)\s*\}$/);
+        const shiftRightMatch = primaryRhs.match(/^\{\s*([a-zA-Z_]\w*)\s*,\s*\w+\[[^\]]+\]\s*\}$/);
+        const layer = Math.max(clkPin.layer, rstPin?.layer ?? 0, enPin.layer) + 3;
+        const gateL1 = Math.max(1, layer - 2);
+        const gateL2 = Math.max(2, layer - 1);
         const regId = addNode('REGISTER', tgt.toUpperCase(), layer);
         wire(clkPin, regId, 'clk');
         wire(enPin, regId, 'en');
         if (rstPin) wire(rstPin, regId, 'rst');
         else wire(getConstPin('0'), regId, 'rst');
 
-        if (shiftMatch) {
-          const dinPin = getOrCreateInput(shiftMatch[1]);
+        if (shiftLeftMatch) {
+          const dinPin = getOrCreateInput(shiftLeftMatch[1]);
           wire(dinPin, regId, 'd0');
           wire({ nodeId: regId, handle: 'q0', layer }, regId, 'd1');
           wire({ nodeId: regId, handle: 'q1', layer }, regId, 'd2');
           wire({ nodeId: regId, handle: 'q2', layer }, regId, 'd3');
+        } else if (shiftRightMatch) {
+          const dinPin = getOrCreateInput(shiftRightMatch[1]);
+          wire(dinPin, regId, 'd3');
+          wire({ nodeId: regId, handle: 'q3', layer }, regId, 'd2');
+          wire({ nodeId: regId, handle: 'q2', layer }, regId, 'd1');
+          wire({ nodeId: regId, handle: 'q1', layer }, regId, 'd0');
         } else {
-          // Parallel input or counter increment feedback
           const dinPort = portByName.get(primaryRhs);
           if (dinPort && dinPort.width >= 4) {
             wire(getOrCreateInput(`${primaryRhs}[0]`), regId, 'd0');
             wire(getOrCreateInput(`${primaryRhs}[1]`), regId, 'd1');
             wire(getOrCreateInput(`${primaryRhs}[2]`), regId, 'd2');
             wire(getOrCreateInput(`${primaryRhs}[3]`), regId, 'd3');
-          } else {
-            // Self-increment / state toggle feedback
-            const inv0 = addNode('NOT', 'INC_BIT0', Math.max(1, layer - 1));
+          } else if (new RegExp(`\\b${tgt}\\s*-\\s*(?:\\d+'[bdh])?0*1\\b`, 'i').test(primaryRhs)) {
+            // Full 4-bit ripple-borrow decrementer (-1): d0=~q0, d1=q1^~q0, b1=~q1&~q0, d2=q2^b1, b2=~q2&b1, d3=q3^b2
+            const inv0 = addNode('NOT', 'DEC_BIT0', gateL1);
             wire({ nodeId: regId, handle: 'q0', layer }, inv0, 'a');
-            wire({ nodeId: inv0, handle: 'out', layer: layer - 1 }, regId, 'd0');
+            wire({ nodeId: inv0, handle: 'out', layer: gateL1 }, regId, 'd0');
+
+            const xor1 = addNode('XOR', 'DEC_BIT1', gateL1);
+            wire({ nodeId: regId, handle: 'q1', layer }, xor1, 'a');
+            wire({ nodeId: inv0, handle: 'out', layer: gateL1 }, xor1, 'b');
+            wire({ nodeId: xor1, handle: 'out', layer: gateL1 }, regId, 'd1');
+
+            const invq1 = addNode('NOT', 'DEC_INV_Q1', gateL1);
+            wire({ nodeId: regId, handle: 'q1', layer }, invq1, 'a');
+            const and1 = addNode('AND', 'BORROW_1', gateL2);
+            wire({ nodeId: invq1, handle: 'out', layer: gateL1 }, and1, 'a');
+            wire({ nodeId: inv0, handle: 'out', layer: gateL1 }, and1, 'b');
+
+            const xor2 = addNode('XOR', 'DEC_BIT2', gateL2);
+            wire({ nodeId: regId, handle: 'q2', layer }, xor2, 'a');
+            wire({ nodeId: and1, handle: 'out', layer: gateL2 }, xor2, 'b');
+            wire({ nodeId: xor2, handle: 'out', layer: gateL2 }, regId, 'd2');
+
+            const invq2 = addNode('NOT', 'DEC_INV_Q2', gateL1);
+            wire({ nodeId: regId, handle: 'q2', layer }, invq2, 'a');
+            const and2 = addNode('AND', 'BORROW_2', gateL2);
+            wire({ nodeId: invq2, handle: 'out', layer: gateL1 }, and2, 'a');
+            wire({ nodeId: and1, handle: 'out', layer: gateL2 }, and2, 'b');
+
+            const xor3 = addNode('XOR', 'DEC_BIT3', gateL2);
+            wire({ nodeId: regId, handle: 'q3', layer }, xor3, 'a');
+            wire({ nodeId: and2, handle: 'out', layer: gateL2 }, xor3, 'b');
+            wire({ nodeId: xor3, handle: 'out', layer: gateL2 }, regId, 'd3');
+          } else {
+            // Full 4-bit ripple-carry incrementer (+1):
+            // d0 = ~q0, d1 = q1 ^ q0, d2 = q2 ^ (q1 & q0), d3 = q3 ^ (q2 & q1 & q0)
+            const inv0 = addNode('NOT', 'INC_BIT0', gateL1);
+            wire({ nodeId: regId, handle: 'q0', layer }, inv0, 'a');
+            wire({ nodeId: inv0, handle: 'out', layer: gateL1 }, regId, 'd0');
+
+            const xor1 = addNode('XOR', 'INC_BIT1', gateL1);
+            wire({ nodeId: regId, handle: 'q1', layer }, xor1, 'a');
+            wire({ nodeId: regId, handle: 'q0', layer }, xor1, 'b');
+            wire({ nodeId: xor1, handle: 'out', layer: gateL1 }, regId, 'd1');
+
+            const and1 = addNode('AND', 'CARRY_1', gateL1);
+            wire({ nodeId: regId, handle: 'q1', layer }, and1, 'a');
+            wire({ nodeId: regId, handle: 'q0', layer }, and1, 'b');
+
+            const xor2 = addNode('XOR', 'INC_BIT2', gateL2);
+            wire({ nodeId: regId, handle: 'q2', layer }, xor2, 'a');
+            wire({ nodeId: and1, handle: 'out', layer: gateL1 }, xor2, 'b');
+            wire({ nodeId: xor2, handle: 'out', layer: gateL2 }, regId, 'd2');
+
+            const and2 = addNode('AND', 'CARRY_2', gateL2);
+            wire({ nodeId: regId, handle: 'q2', layer }, and2, 'a');
+            wire({ nodeId: and1, handle: 'out', layer: gateL1 }, and2, 'b');
+
+            const xor3 = addNode('XOR', 'INC_BIT3', gateL2);
+            wire({ nodeId: regId, handle: 'q3', layer }, xor3, 'a');
+            wire({ nodeId: and2, handle: 'out', layer: gateL2 }, xor3, 'b');
+            wire({ nodeId: xor3, handle: 'out', layer: gateL2 }, regId, 'd3');
           }
         }
 
