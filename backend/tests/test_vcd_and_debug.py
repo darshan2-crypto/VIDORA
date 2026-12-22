@@ -914,3 +914,83 @@ def test_ask_ai_repairs_testbench_comma_decls_signs_loops_and_typos(client):
     )
     assert cmp_rtl.status_code == 200 and cmp_rtl.json()["result"]["success"] is True, cmp_rtl.json()
 
+    # 3. Exact user screenshot repro: tb_fsm_101 missing ';' on `always #5 clk = ~clk` (causing 16 cascading errors)
+    # Must fix cleanly on `fix error` without returning Wikipedia "Fixer (person)"
+    fsm_101_dut = (
+        "`timescale 1ns/1ps\n"
+        "module fsm_101(input wire clk, input wire rst_n, input wire din, output reg detected);\n"
+        "  localparam [1:0] S_IDLE=2'd0, S_1=2'd1, S_10=2'd2, S_101=2'd3;\n"
+        "  reg [1:0] state, next_state;\n"
+        "  always @(posedge clk) if (!rst_n) state <= S_IDLE; else state <= next_state;\n"
+        "  always @(*) begin\n"
+        "    next_state = state;\n"
+        "    case (state)\n"
+        "      S_IDLE: next_state = din ? S_1 : S_IDLE;\n"
+        "      S_1:    next_state = din ? S_1 : S_10;\n"
+        "      S_10:   next_state = din ? S_101 : S_IDLE;\n"
+        "      S_101:  next_state = din ? S_1 : S_10;\n"
+        "      default: next_state = S_IDLE;\n"
+        "    endcase\n"
+        "    detected = (state == S_101);\n"
+        "  end\n"
+        "endmodule\n"
+    )
+    broken_fsm_tb = (
+        "`timescale 1ns/1ps\n"
+        "module tb_fsm_101;\n"
+        "    reg clk = 0;\n"
+        "    reg rst_n, din;\n"
+        "    wire detected;\n"
+        "    reg [6:0] stream = 7'b1011010;\n"
+        "    integer i;\n"
+        "    fsm_101 dut (.clk(clk), .rst_n(rst_n), .din(din), .detected(detected));\n"
+        "    always #5 clk = ~clk\n"
+        "\n"
+        "    initial begin\n"
+        '        $dumpfile("dump.vcd");\n'
+        "        $dumpvars(0, tb_fsm_101);\n"
+        "        rst_n = 0; din = 0;\n"
+        "        @(posedge clk); #1;\n"
+        "        rst_n = 1;\n"
+        "        for (i = 6, i >= 0, i = i - 1) begin\n"
+        "            din = stream[i]\n"
+        "            @(posedge clk); #1;\n"
+        '            $display("bit=%b -> detected=%b", din, detected);\n'
+        "        end;\n"
+        "        $finish;\n"
+        "    end\n"
+        "endmodule\n"
+    )
+    r_fsm_tb = client.post(
+        "/api/debug/assist",
+        json={
+            "target_file_path": "tb_fsm_101.v",
+            "target_file_content": broken_fsm_tb,
+            "context_files": [{"path": "fsm_101.v", "content": fsm_101_dut}],
+            "user_question": "fix error",
+            "assist_mode": "debug",
+        },
+    )
+    assert r_fsm_tb.status_code == 200
+    body_fsm_tb = r_fsm_tb.json()
+    assert body_fsm_tb["hasPatch"] is True
+    assert "wikipedia" not in body_fsm_tb["providerUsed"].lower()
+    assert "always #5 clk = ~clk;" in body_fsm_tb["patchedContent"]
+    assert "for (i = 6; i >= 0; i = i - 1) begin" in body_fsm_tb["patchedContent"]
+    assert "din = stream[i];" in body_fsm_tb["patchedContent"]
+    assert "end;" not in body_fsm_tb["patchedContent"]
+
+    sim_fsm = client.post(
+        "/api/simulations/run",
+        json={
+            "top_module": "tb_fsm_101",
+            "standard": "2005",
+            "files": [
+                {"path": "fsm_101.v", "content": fsm_101_dut},
+                {"path": "tb_fsm_101.v", "content": body_fsm_tb["patchedContent"]},
+            ],
+        },
+    )
+    assert sim_fsm.status_code == 200 and sim_fsm.json()["result"]["success"] is True, sim_fsm.json()
+
+

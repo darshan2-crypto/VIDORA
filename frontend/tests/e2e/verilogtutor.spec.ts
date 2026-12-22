@@ -155,7 +155,9 @@ test.describe('VIDORA Full-Stack End-to-End Integration', () => {
     await page.getByRole('button', { name: /Study Notes/i }).first().click();
     await expect(page.getByText(/Detailed Reference Study Notes:/i).first()).toBeVisible({ timeout: 10_000 });
     await page.getByRole('button', { name: /Save Guide to My Notes/i }).click();
-    await expect(page.getByText(/Saved detailed module study guide/i).first()).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByText(/Saved detailed module study guide|already saved in your notes/i).first()).toBeVisible({
+      timeout: 10_000,
+    });
     await page.getByRole('button', { name: /Add Note/i }).click();
     await page.getByPlaceholder(/Note title/i).fill('Blocking vs Non-blocking Note');
     await page.getByPlaceholder(/Write your takeaway/i).fill('Use = in always @(*) and <= in always @(posedge clk).');

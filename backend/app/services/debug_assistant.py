@@ -90,6 +90,20 @@ _DIAGNOSTIC_PATTERNS = [
         "A variable or signal declaration (such as 'integer', 'reg', or 'wire') is missing a terminating semicolon ';' or has an extra separator.",
         "Inspect the declaration lines above the reported line and ensure each terminates cleanly with ';'.",
     ),
+    (
+        re.compile(r"^(?P<file>[^:\s]+):(?P<line>\d+):\s*error:\s*Malformed statement", re.IGNORECASE),
+        "error",
+        "Malformed Statement (Check Preceding ';')",
+        "The compiler failed parsing this statement, typically because a previous statement (like 'always #5 clk = ~clk') is missing a semicolon ';' or block wrapper.",
+        "Inspect this line and the preceding non-blank line for a missing semicolon ';', missing 'begin'/'end', or stray operator.",
+    ),
+    (
+        re.compile(r"^(?P<file>[^:\s]+):(?P<line>\d+):\s*error:\s*Invalid module (?:item|instantiation)", re.IGNORECASE),
+        "error",
+        "Invalid Module Item / Unclosed Block Above",
+        "A procedural statement or port expression appeared at module scope, often triggered when a missing ';' or unmatched 'begin'/'end' breaks 'initial'/'always' above.",
+        "Check immediately above this line for a missing ';' on 'always'/'assign'/instantiations or an extra/missing 'begin'/'end'.",
+    ),
 ]
 
 
@@ -876,12 +890,46 @@ def _apply_deterministic_rtl_fixes(
             patched = "".join(m_lines)
             changes.append("Inserted missing 'assign' keyword on continuous module-level assignment.")
 
-    # 0e. Add missing semicolons reported via syntax error (file-scoped, walks back across blank/comment lines) + static declarations missing ';'
+    # 0e. Add missing semicolons reported via syntax error (file-scoped, walks back across blank/comment lines) + static statements missing ';'
+    # Pre-clean `end;` (invalid semicolon after `end`), `for (init, cond, step)` commas, and `always #N;` before clock toggle
+    pre_semi_fixed, end_semi_cnt = re.subn(r"(^[ \t]*)end\s*;\s*(?=//|$)", r"\1end", patched, flags=re.MULTILINE)
+    if end_semi_cnt > 0 and pre_semi_fixed != patched:
+        patched = pre_semi_fixed
+        changes.append("Removed illegal ';' after 'end' keyword.")
+    pre_for_fixed, for_comma_cnt = re.subn(
+        r"\bfor\s*\(\s*([^;()]+?)\s*,\s*([^;()]+?(?:<=|>=|<|>|==|!=)[^;()]+?)\s*,\s*([^;()]+?)\s*\)",
+        r"for (\1; \2; \3)",
+        patched,
+    )
+    if for_comma_cnt > 0 and pre_for_fixed != patched:
+        patched = pre_for_fixed
+        changes.append("Replaced ',' with ';' inside 'for (...; ...; ...)' loop header.")
+
+    def _is_inline_complete_ctrl_stmt(s: str) -> bool:
+        """Return True if a line starts with always/initial/if/else and has a complete inline assignment/$task missing ';'."""
+        m_ctrl = re.match(
+            r"^(?:always(?:_ff|_comb|_latch)?\s*(?:@\s*\([^)]*\)|@\s*\*|#\s*\d+(?:\.\d+)?)\s*|initial\s+(?:#\s*\d+(?:\.\d+)?\s*)?|(?:else\s+)?if\s*\([^()]*\)\s*(?:#\s*\d+(?:\.\d+)?\s*)?|else\s+)(.+)$",
+            s,
+        )
+        if not m_ctrl:
+            return False
+        rest = m_ctrl.group(1).strip()
+        if not rest or rest.startswith(("begin", "if", "case", "for", "while", "repeat", "forever")):
+            return False
+        if rest.endswith((";", ",", "(", "{", "[", ":", "+", "-", "*", "/", "&", "|", "^", "~", "?", "=", "<", ">", "begin", "\\")):
+            return False
+        # Must look like an assignment or system call
+        return bool(re.search(r"(?:<=|(?<![!<>=])=(?![=]))|^\$\w+", rest))
+
     s_lines = patched.splitlines(keepends=True)
     semi_changed = False
     fname_base = os.path.basename(file_path.replace("\\", "/"))
     all_syn = list(
-        re.finditer(r"([^\s:\n]+):(\d+):\s*(?:syntax error|error:\s*Syntax error in variable list)", compile_stderr, re.IGNORECASE)
+        re.finditer(
+            r"([^\s:\n]+):(\d+):\s*(?:syntax error|error:\s*(?:Syntax error in variable list|Malformed statement|Invalid module (?:item|instantiation)|Syntax in assignment))",
+            compile_stderr,
+            re.IGNORECASE,
+        )
     )
     scoped_syn = [m for m in all_syn if os.path.basename(m.group(1).replace("\\", "/")) == fname_base]
     syn_matches = scoped_syn if scoped_syn else ([m for m in all_syn if not re.search(r"\.(?:v|sv|vh|svh)$", m.group(1), re.IGNORECASE)])
@@ -890,22 +938,23 @@ def _apply_deterministic_rtl_fixes(
     for sm in syn_matches:
         ln_num = int(sm.group(2))
         syn_lines.add(ln_num)
-        # Walk backwards skipping blank/comment lines up to 5 lines so blank lines never hide missing ';'
+        # Walk backwards skipping blank/comment lines up to 5 non-empty lines so preceding statements (e.g. `always #5 clk = ~clk`) are checked
         checked_prev = 0
-        for prev_ln in range(ln_num - 1, max(0, ln_num - 6), -1):
+        for prev_ln in range(ln_num - 1, max(0, ln_num - 8), -1):
             p_raw = s_lines[prev_ln - 1] if 1 <= prev_ln <= len(s_lines) else ""
             p_code = re.sub(r"//.*$", "", p_raw).strip()
             if not p_code:
                 continue
             syn_lines.add(prev_ln)
             checked_prev += 1
-            if checked_prev >= 2:
+            if checked_prev >= 3:
                 break
 
-    # Also statically detect standalone declaration/system-call lines missing ';' inside module body (never inside module (...) port headers)
+    # Also statically detect standalone statements/decls/inline-always/instantiations missing ';' inside module body
     in_hdr_parens = 0
     in_block_cmt = False
     hdr_line_nums: set[int] = set()
+    stripped_body_lines: Dict[int, str] = {}
     for li_zero, raw_st in enumerate(s_lines):
         st_code = raw_st
         if in_block_cmt:
@@ -922,6 +971,7 @@ def _apply_deterministic_rtl_fixes(
                 st_code = before_c
                 in_block_cmt = True
         st_code = re.sub(r"//.*$", "", st_code).strip()
+        stripped_body_lines[li_zero] = st_code
         if not st_code:
             if in_hdr_parens > 0:
                 hdr_line_nums.add(li_zero + 1)
@@ -933,11 +983,20 @@ def _apply_deterministic_rtl_fixes(
                 in_hdr_parens = 0
             continue
         if re.match(
-            r"^(?:reg|wire|logic|integer|real|time|genvar|localparam|parameter|\$finish|\$stop|\$display|\$monitor|\$dumpfile|\$dumpvars)\b",
+            r"^(?:reg|wire|logic|integer|real|time|genvar|localparam|parameter|assign|\$finish|\$stop|\$display|\$monitor|\$dumpfile|\$dumpvars)\b",
             st_code,
         ):
             if not st_code.endswith((";", ",", "(", "+", "-", "*", "&", "|", "^", "=", "?", ":", "\\")):
                 syn_lines.add(li_zero + 1)
+        elif _is_inline_complete_ctrl_stmt(st_code):
+            syn_lines.add(li_zero + 1)
+        elif re.match(r"^[a-zA-Z_]\w*(?:\s*#\s*\([^;]*\))?\s+[a-zA-Z_]\w*\s*\([^;]*\)$", st_code):
+            syn_lines.add(li_zero + 1)
+        elif re.match(
+            r"^(?:[a-zA-Z0-9_'\[\]:]+\s*:\s*)?(?!parameter\b|localparam\b|input\b|output\b|inout\b|reg\b|wire\b|logic\b|integer\b|for\b|while\b|if\b|else\b)(?:\{[^}]+\}|[a-zA-Z_]\w*(?:\s*\[[^\]]+\])?)\s*(?:<=|(?<![!<>=])=(?![=]))\s*.+$",
+            st_code,
+        ) and not st_code.endswith((";", ",", "(", "{", "[", ":", "+", "-", "*", "/", "&", "|", "^", "~", "?", "=", "<", ">", "\\")):
+            syn_lines.add(li_zero + 1)
 
     for target_ln in sorted(syn_lines):
         if target_ln in hdr_line_nums:
@@ -955,9 +1014,19 @@ def _apply_deterministic_rtl_fixes(
             continue
         if stripped_s.endswith((";", ",", "(", "{", "[", ":", "+", "-", "*", "/", "&", "|", "^", "~", "?", "=", "<", ">", "begin", "end", "else", "endmodule", "endcase", "generate", "endgenerate", "fork", "join", "\\")):
             continue
-        if re.match(r"^(?:`timescale|`define|`ifdef|`ifndef|`else|`endif|`include|module\b|always\b|always_ff\b|always_comb\b|initial\b|if\b|else\b|for\b|while\b|repeat\b|forever\b|case[xz]?\b|function\b|task\b|generate\b)", stripped_s):
+        is_inline_ctrl = _is_inline_complete_ctrl_stmt(stripped_s)
+        if not is_inline_ctrl and re.match(r"^(?:`timescale|`define|`ifdef|`ifndef|`else|`endif|`include|module\b|always\b|always_ff\b|always_comb\b|initial\b|if\b|else\b|for\b|while\b|repeat\b|forever\b|case[xz]?\b|function\b|task\b|generate\b)", stripped_s):
             continue
-        if stripped_s.endswith(")") and not re.match(r"^(?:\$\w+|assign\b|[a-zA-Z_]\w*(?:\s*#\s*\([^;]*\))?\s+[a-zA-Z_]\w*\s*\(|[a-zA-Z_]\w*(?:\[[^\]]+\])?\s*(?:<=|=))", stripped_s):
+        if not is_inline_ctrl and stripped_s.endswith(")") and not re.match(r"^(?:\$\w+|assign\b|[a-zA-Z_]\w*(?:\s*#\s*\([^;]*\))?\s+[a-zA-Z_]\w*\s*\(|(?:\{[^}]+\}|[a-zA-Z_]\w*(?:\[[^\]]+\])?)\s*(?:<=|=))", stripped_s):
+            continue
+        # Guard against splitting a multi-line expression continued on next non-empty line (unless inline/err line)
+        next_nonempty = ""
+        for nj in range(idx_l + 1, min(len(s_lines), idx_l + 4)):
+            nc_tmp = re.sub(r"//.*$", "", s_lines[nj]).strip()
+            if nc_tmp:
+                next_nonempty = nc_tmp
+                break
+        if next_nonempty.startswith(("&&", "||", "?", ":", "+", "-", "*", "/", "&", "|", "^", ")")):
             continue
         s_lines[idx_l] = code_part_s + ";" + cmt_part_s + eol_part_s
         semi_changed = True
@@ -2632,12 +2701,30 @@ def _answer_code_or_general_question(
             hints.append("• No edge-triggered flip-flops (`<=` inside `always @(posedge clk)`) detected yet — sequential designs require clocked state updates.")
         return "\n".join(hints), "", "builtin-rtl-engine"
 
-    # 6. Wikipedia factual lookup if non-empty question wasn't answered above
-    if len(re.findall(r"[a-zA-Z]{3,}", ql)) >= 1:
+    # 6. Wikipedia factual lookup ONLY for genuine non-debug general-knowledge queries (never hijack "fix error"/"debug"!)
+    debug_or_code_terms = (
+        "fix", "fixer", "error", "correct", "repair", "debug", "solve", "patch", "bug", "issue", "syntax",
+        "compile", "simulation", "testbench", "waveform", "vcd", "verilog", "systemverilog", "rtl", "hdl",
+        "module", "always", "initial", "assign", "wire", "reg", "logic", "posedge", "negedge", "semicolon",
+        "timescale", "dump", "finish", "signed", "unsigned", "this code", "my code", "file",
+    )
+    is_debug_or_code_ask = any(t in ql for t in debug_or_code_terms)
+    if not diagnostics and not is_debug_or_code_ask and len(re.findall(r"[a-zA-Z]{3,}", ql)) >= 1:
         wiki = _lookup_wikipedia_summary(question)
         if wiki:
             wt, we, wu = wiki
             return f"**{wt}**\n{we}" + (f"\n\nSource: {wu}" if wu else ""), "", "builtin-tutor + wikipedia"
+
+    if diagnostics:
+        diag_summary = "\n".join(
+            f"• [{d.get('severity', 'error').upper()}] Line {d.get('line') or '?'}: {d.get('title')} — {d.get('suggestion')}"
+            for d in diagnostics[:5]
+        )
+        return (
+            f"Checked `{safe_target}` ({len(lines)} lines). No automatic one-click rewrite could safely guess the intended logic here — inspect these compiler/lint diagnostics:\n{diag_summary}",
+            "",
+            "builtin-rtl-engine",
+        )
 
     return "", "", "builtin-rtl-engine"
 
