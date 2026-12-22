@@ -1,9 +1,11 @@
-# VerilogTutor User Guide
+# VIDORA User Guide
 
-1. **Dashboard & Projects**: Start on `/dashboard` or `/projects` to create a project from one of the 8 Verilog templates or create a Visual Circuit project. You can rename, duplicate, export as `.zip`, or import archives anytime.
+1. **Dashboard & Projects**: Start on `/dashboard` or `/projects` to create a blank RTL project, pick one of the 8 optional Verilog templates, or create a Visual Circuit project. You can rename, duplicate, export as `.zip`, or import archives anytime.
 2. **RTL Playground (`/playground`)**:
-   - Use the left File Explorer to add, rename, or delete `.v` / `.sv` files.
-   - Edit code in the Monaco editor (`Ctrl+S` saves immediately; autosave runs automatically when enabled).
+   - Opens into a clean blank RTL workspace (`main.v`) so you can immediately write, format, compile, and simulate custom Verilog without choosing a template—or open any saved project from the selector.
+   - Use the left File Explorer to add blank `.v` / `.sv` files, rename or delete files, or insert optional template files.
+   - Edit code in the Monaco editor (`Ctrl+S` saves saved projects or prompts to save a blank workspace as a project; autosave runs only on saved non-reset buffers).
+   - Click **Reset** to clear the active editor content, console, diagnostics, and waveform session (`"Editor cleared successfully."`); use **Revert to Saved** on a saved project to explicitly reload the saved code, or **Reset Sim** to clear simulation outputs only.
    - Choose `Verilog-2005` or `SystemVerilog (-g2012)` and verify `Top Module`.
    - Click **Compile** to check syntax/elaboration, or **Run Simulation** to execute your testbench and load `dump.vcd` into the Waveform Viewer.
    - Open the **Debug Assistant** tab to read explanations of compiler errors and RTL lint tips (click `file:line` to jump straight to that line).

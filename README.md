@@ -10,7 +10,7 @@ VIDORA is a unified, open-source, browser-based VLSI engineering IDE, digital ci
 
 ## Key Features
 
-- **Monaco RTL Playground**: Multi-file VS Code-inspired workspace with custom Verilog/SystemVerilog highlighting, code snippets, folding, multiple tabs, unsaved indicators, autosave, and 8 built-in design templates (`basic_module`, `testbench`, `half_adder`, `full_adder`, `multiplexer`, `counter`, `shift_register`, `fsm`).
+- **Monaco RTL Playground**: Blank-first multi-file VS Code-inspired workspace with custom Verilog/SystemVerilog highlighting, code formatting, folding, multiple tabs, unsaved indicators, autosave, explicit `Reset` (Clear Editor) vs `Revert to Saved`, and 8 optional built-in design templates (`basic_module`, `testbench`, `half_adder`, `full_adder`, `multiplexer`, `counter`, `shift_register`, `fsm`).
 - **Real Icarus Verilog & VVP Execution**: Compiles and executes multi-module RTL and testbenches using `iverilog` and `vvp` inside isolated ephemeral workspaces with configurable CPU, memory, PID, output-size, and timeout limits and disabled network access.
 - **Visual Digital Circuit Designer**: Interactive React Flow schematic editor with Input (`INPUT_SWITCH`, `CLOCK`, `CONST_ZERO`, `CONST_ONE`), Logic (`AND`, `OR`, `NOT`, `NAND`, `NOR`, `XOR`, `XNOR`), Output (`LED`, `OUTPUT_DISPLAY`), Sequential (`DFF`, `REGISTER`), and Advanced (`MUX`, `DECODER`, `ENCODER`) components, live 4-state (`0`, `1`, `X`, `Z`) evaluation, validation (combinational cycle & multi-driver checks), automatic combinational truth tables, and structural Verilog export.
 - **Common Waveform Viewer**: Shared interactive SVG waveform renderer consuming both IEEE 1364 VCD files (from Icarus Verilog) and Visual Circuit event traces—supporting timescale rulers, zoom/pan, cursor inspection, multi-bit bus expansion, Hex/Bin/Dec radix toggling, and CSV/JSON/VCD export.
@@ -180,7 +180,7 @@ npx playwright test --reporter=list
 
 ## Using VIDORA
 
-- **RTL Playground**: Select or create an RTL project, edit `.v` or `.sv` files in Monaco, select `Verilog-2005` or `SystemVerilog (-g2012)`, set Top Module, click **Compile** or **Run Simulation**, inspect compiler/simulation logs, review **Debug Assistant** hints, and explore signals in the **Waveform Viewer**.
+- **RTL Playground**: Opens into a blank Verilog/SystemVerilog editor so you can write, compile, and simulate custom RTL immediately without selecting a template—or open/create saved projects, add extra files, format code, insert optional templates, click **Compile** or **Run Simulation**, click **Reset** to clear the active editor and session (or **Revert to Saved** on a saved project), review **Debug Assistant** hints, and inspect signals in the **Waveform Viewer**.
 - **Circuit Designer**: Drag or click components onto the React Flow canvas, wire pins together, toggle binary input switches directly on nodes, click **Step Tick** or **Simulate Waveform**, generate **Truth Tables**, and export structural Verilog into the RTL Playground.
 - **Learning Hub & Challenges**: Follow the 16 lessons in `/learn` and solve the 12 server-graded coding challenges in `/challenges`.
 
