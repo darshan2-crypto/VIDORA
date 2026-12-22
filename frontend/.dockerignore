@@ -1,0 +1,9 @@
+node_modules/
+dist/
+build/
+playwright-report/
+test-results/
+.vitest/
+coverage/
+.env
+.env.local

@@ -1,0 +1,80 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: verilogtutor-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-verilogtutor}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-verilogtutor}
+      POSTGRES_DB: ${POSTGRES_DB:-verilogtutor}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-verilogtutor}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  sim-worker:
+    build:
+      context: ./simulator/docker
+      dockerfile: Dockerfile.worker
+    image: verilogtutor-sim-worker:latest
+    profiles:
+      - worker-image
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: verilogtutor-backend
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://verilogtutor:verilogtutor@postgres:5432/verilogtutor}
+      SECRET_KEY: ${SECRET_KEY:-dev-secret-change-in-production}
+      SIMULATOR_MODE: ${SIMULATOR_MODE:-native}
+      IVERILOG_PATH: ${IVERILOG_PATH:-iverilog}
+      VVP_PATH: ${VVP_PATH:-vvp}
+      # Defaults to true for single-user local Docker launch; set ALLOW_LOCAL_DEV_MODE=false + strong SECRET_KEY in multi-user production
+      ALLOW_LOCAL_DEV_MODE: ${ALLOW_LOCAL_DEV_MODE:-true}
+      REMOTE_ACCESS_GATE_ENABLED: ${REMOTE_ACCESS_GATE_ENABLED:-false}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8080,http://localhost:5173,http://localhost:5174}
+      LOCAL_STORAGE_DIR: /app/storage
+      AI_DEBUG_PROVIDER: ${AI_DEBUG_PROVIDER:-none}
+      AI_MODEL: ${AI_MODEL:-}
+      AI_BASE_URL: ${AI_BASE_URL:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    volumes:
+      - sim_storage:/app/storage
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: verilogtutor-frontend
+    ports:
+      - "${FRONTEND_PORT:-8080}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  sim_storage:
