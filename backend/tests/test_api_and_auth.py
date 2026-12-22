@@ -452,3 +452,307 @@ def test_public_hosting_mode_and_spa_serving(client, tmp_path, monkeypatch):
     assert client.get("/assets/missing.js").status_code == 404
     assert client.get("/api/nonexistent-route").status_code == 404
     assert "/{full_path:path}" not in client.get("/openapi.json").json()["paths"]
+
+
+def test_blank_project_creation_and_custom_verilog_execution(client):
+    # Blank project via explicit template="blank"
+    blank_explicit = client.post(
+        "/api/projects",
+        json={"name": "Blank Explicit", "project_type": "rtl", "template": "blank"},
+    )
+    assert blank_explicit.status_code == 201
+    b1 = blank_explicit.json()
+    assert b1["topModule"] == ""
+    assert len(b1["files"]) == 1
+    assert b1["files"][0]["path"] == "main.v"
+    assert b1["files"][0]["content"] == ""
+
+    # Blank project when template is omitted
+    blank_omitted = client.post(
+        "/api/projects",
+        json={"name": "Blank Omitted", "project_type": "rtl"},
+    )
+    assert blank_omitted.status_code == 201
+    b2 = blank_omitted.json()
+    assert b2["topModule"] == ""
+    assert len(b2["files"]) == 1
+    assert b2["files"][0]["content"] == ""
+
+    # Optional templates remain supported
+    tpl_proj = client.post(
+        "/api/projects",
+        json={"name": "Optional Counter", "project_type": "rtl", "template": "counter"},
+    )
+    assert tpl_proj.status_code == 201
+    assert len(tpl_proj.json()["files"]) >= 2
+
+    # Check whether Icarus Verilog is available in current test environment
+    health = client.get("/api/health").json()
+    if not health.get("simulatorAvailable"):
+        return
+
+    # 1. Custom combinational AND gate compile without template (project_id omitted)
+    and_compile = client.post(
+        "/api/simulations/compile",
+        json={
+            "top_module": "and_gate",
+            "standard": "2005",
+            "files": [
+                {
+                    "path": "main.v",
+                    "content": "module and_gate(input a, input b, output y);\n  assign y = a & b;\nendmodule\n",
+                }
+            ],
+        },
+    )
+    assert and_compile.status_code == 200
+    assert and_compile.json()["result"]["success"] is True
+
+    # 2. Invalid Verilog code produces genuine compiler error
+    bad_compile = client.post(
+        "/api/simulations/compile",
+        json={
+            "top_module": "bad_mod",
+            "standard": "2005",
+            "files": [
+                {
+                    "path": "main.v",
+                    "content": "module bad_mod(input a, output y);\n  assign y = a &\nendmodule\n",
+                }
+            ],
+        },
+    )
+    assert bad_compile.status_code == 200
+    assert bad_compile.json()["status"] == "compile_error"
+    assert bad_compile.json()["result"]["success"] is False
+    assert len(bad_compile.json()["result"]["diagnostics"]) >= 1
+
+    # 3. Multi-module + sequential DFF + testbench + VCD generation without project_id
+    multi_run = client.post(
+        "/api/simulations/run",
+        json={
+            "top_module": "tb_custom",
+            "standard": "2005",
+            "files": [
+                {
+                    "path": "dut.v",
+                    "content": (
+                        "module dff_sync(input clk, input rst, input d, output reg q);\n"
+                        "  always @(posedge clk) begin\n"
+                        "    if (rst) q <= 1'b0;\n"
+                        "    else q <= d;\n"
+                        "  end\n"
+                        "endmodule\n"
+                        "module up_down_cnt #(parameter W=4) (input clk, input rst, input up, output reg [W-1:0] cnt);\n"
+                        "  always @(posedge clk) begin\n"
+                        "    if (rst) cnt <= 0;\n"
+                        "    else if (up) cnt <= cnt + 1'b1;\n"
+                        "    else cnt <= cnt - 1'b1;\n"
+                        "  end\n"
+                        "endmodule\n"
+                    ),
+                },
+                {
+                    "path": "tb_custom.v",
+                    "content": (
+                        "`timescale 1ns/1ps\n"
+                        "module tb_custom;\n"
+                        "  reg clk = 0, rst = 1, d = 0, up = 1;\n"
+                        "  wire q;\n"
+                        "  wire [3:0] cnt;\n"
+                        "  dff_sync u_dff(.clk(clk), .rst(rst), .d(d), .q(q));\n"
+                        "  up_down_cnt #(.W(4)) u_cnt(.clk(clk), .rst(rst), .up(up), .cnt(cnt));\n"
+                        "  always #5 clk = ~clk;\n"
+                        "  initial begin\n"
+                        "    $dumpfile(\"dump.vcd\");\n"
+                        "    $dumpvars(0, tb_custom);\n"
+                        "    #12 rst = 0; d = 1;\n"
+                        "    #20 up = 0;\n"
+                        "    #10 $display(\"Q=%b CNT=%d\", q, cnt);\n"
+                        "    #5 $finish;\n"
+                        "  end\n"
+                        "endmodule\n"
+                    ),
+                },
+            ],
+        },
+    )
+    assert multi_run.status_code == 200
+    mr_json = multi_run.json()
+    assert mr_json["status"] == "completed"
+    assert mr_json["result"]["success"] is True
+    assert "Q=1" in mr_json["result"]["simStdout"]
+    assert mr_json["result"]["hasWaveform"] is True
+
+
+def test_basic_combinational_and_sequential_verilog_suite(client):
+    health = client.get("/api/health").json()
+    if not health.get("simulatorAvailable"):
+        return
+
+    comb_code = """
+`timescale 1ns/1ps
+module gates7(input a, b, output y_and, y_or, y_not, y_nand, y_nor, y_xor, y_xnor);
+  assign y_and  = a & b;
+  assign y_or   = a | b;
+  assign y_not  = ~a;
+  assign y_nand = ~(a & b);
+  assign y_nor  = ~(a | b);
+  assign y_xor  = a ^ b;
+  assign y_xnor = ~(a ^ b);
+endmodule
+
+module half_sub(input a, b, output diff, borrow);
+  assign diff = a ^ b;
+  assign borrow = (~a) & b;
+endmodule
+
+module full_sub(input a, b, bin, output diff, bout);
+  assign diff = a ^ b ^ bin;
+  assign bout = ((~a) & b) | (bin & ~(a ^ b));
+endmodule
+
+module demux1to4(input d, input [1:0] sel, output reg [3:0] y);
+  always @(*) begin
+    y = 4'b0000;
+    case (sel)
+      2'b00: y[0] = d;
+      2'b01: y[1] = d;
+      2'b10: y[2] = d;
+      2'b11: y[3] = d;
+    endcase
+  end
+endmodule
+
+module enc4to2(input [3:0] in, output reg [1:0] out);
+  always @(*) begin
+    if (in[3]) out = 2'b11;
+    else if (in[2]) out = 2'b10;
+    else if (in[1]) out = 2'b01;
+    else out = 2'b00;
+  end
+endmodule
+
+module cmp4(input [3:0] a, b, output eq, gt, lt);
+  assign eq = (a == b);
+  assign gt = (a > b);
+  assign lt = (a < b);
+endmodule
+
+module alu4 #(parameter W = 4) (input [W-1:0] a, b, input [1:0] op, output reg [W-1:0] y);
+  localparam [1:0] OP_ADD = 2'b00, OP_SUB = 2'b01, OP_AND = 2'b10, OP_OR = 2'b11;
+  always @(*) begin
+    case (op)
+      OP_ADD: y = a + b;
+      OP_SUB: y = a - b;
+      OP_AND: y = a & b;
+      OP_OR:  y = a | b;
+    endcase
+  end
+endmodule
+
+module tb_comb;
+  reg a, b, bin, d;
+  reg [1:0] sel, op;
+  reg [3:0] enc_in, x, z;
+  wire y_and, y_or, y_not, y_nand, y_nor, y_xor, y_xnor, hd, hb, fd, fb, eq, gt, lt;
+  wire [3:0] dm_y, alu_y;
+  wire [1:0] enc_out;
+
+  gates7 u_g(a, b, y_and, y_or, y_not, y_nand, y_nor, y_xor, y_xnor);
+  half_sub u_hs(a, b, hd, hb);
+  full_sub u_fs(a, b, bin, fd, fb);
+  demux1to4 u_dm(d, sel, dm_y);
+  enc4to2 u_en(enc_in, enc_out);
+  cmp4 u_cm(x, z, eq, gt, lt);
+  alu4 u_alu(x, z, op, alu_y);
+
+  initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb_comb);
+    a = 1; b = 0; bin = 1; d = 1; sel = 2'b10; enc_in = 4'b0100; x = 4'd6; z = 4'd3; op = 2'b00;
+    #5;
+    if (y_and !== 0 || y_or !== 1 || y_not !== 0 || y_nand !== 1 || y_nor !== 0 || y_xor !== 1 || y_xnor !== 0) $fatal(1);
+    if (hd !== 1 || hb !== 0 || fd !== 0 || fb !== 0) $fatal(1);
+    if (dm_y !== 4'b0100 || enc_out !== 2'b10 || !gt || eq || lt || alu_y !== 4'd9) $fatal(1);
+    op = 2'b01; #5;
+    if (alu_y !== 4'd3) $fatal(1);
+    $display("COMB_ALL_PASS");
+    $finish;
+  end
+endmodule
+"""
+
+    seq_code = """
+`timescale 1ns/1ps
+module ff_pack(input clk, rst_async, s, r, j, k, t, output reg q_sr, q_jk, q_t);
+  always @(posedge clk or posedge rst_async) begin
+    if (rst_async) begin
+      q_sr <= 0; q_jk <= 0; q_t <= 0;
+    end else begin
+      if (s && !r) q_sr <= 1'b1;
+      else if (!s && r) q_sr <= 1'b0;
+
+      case ({j, k})
+        2'b10: q_jk <= 1'b1;
+        2'b01: q_jk <= 1'b0;
+        2'b11: q_jk <= ~q_jk;
+        default: q_jk <= q_jk;
+      endcase
+
+      if (t) q_t <= ~q_t;
+    end
+  end
+endmodule
+
+module ring_and_johnson(input clk, rst, output reg [3:0] ring, output reg [3:0] johnson);
+  always @(posedge clk) begin
+    if (rst) begin
+      ring <= 4'b0001;
+      johnson <= 4'b0000;
+    end else begin
+      ring <= {ring[2:0], ring[3]};
+      johnson <= {johnson[2:0], ~johnson[3]};
+    end
+  end
+endmodule
+
+module tb_seq;
+  reg clk = 0, rst_async = 1, s = 1, r = 0, j = 1, k = 1, t = 1, rst = 1;
+  wire q_sr, q_jk, q_t;
+  wire [3:0] ring, johnson;
+  ff_pack u_ff(clk, rst_async, s, r, j, k, t, q_sr, q_jk, q_t);
+  ring_and_johnson u_rj(clk, rst, ring, johnson);
+
+  always #5 clk = ~clk;
+  initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars(0, tb_seq);
+    #3 rst_async = 0;
+    #9 rst = 0;
+    #20;
+    if (q_sr !== 1'b1 || ring === 4'b0000 || johnson === 4'b0000) $fatal(1);
+    $display("SEQ_ALL_PASS ring=%b johnson=%b", ring, johnson);
+    $finish;
+  end
+endmodule
+"""
+
+    for name, code, expected in [
+        ("tb_comb", comb_code, "COMB_ALL_PASS"),
+        ("tb_seq", seq_code, "SEQ_ALL_PASS"),
+    ]:
+        res = client.post(
+            "/api/simulations/run",
+            json={
+                "top_module": name,
+                "standard": "2005",
+                "files": [{"path": f"{name}.v", "content": code}],
+            },
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["status"] == "completed"
+        assert body["result"]["success"] is True
+        assert expected in body["result"]["simStdout"]
+        assert body["result"]["hasWaveform"] is True

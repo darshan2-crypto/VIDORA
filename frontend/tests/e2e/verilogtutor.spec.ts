@@ -56,6 +56,7 @@ test.describe('VIDORA Full-Stack End-to-End Integration', () => {
     await expect(page.getByTitle('tb_counter4.count')).toBeVisible();
 
     // Verify Debug Assistant strict single-file scope + enhanced AI modes (Explain, Testbench, Waveform)
+    await page.locator('button:has-text("counter4.v")').first().click();
     await page.getByRole('button', { name: /Debug Assistant/i }).click();
     await expect(page.getByText(/Edit scope:.*only/i)).toBeVisible();
     await page.getByRole('button', { name: /Explain Line-by-Line/i }).click();
@@ -350,7 +351,9 @@ test.describe('VIDORA Full-Stack End-to-End Integration', () => {
     await expect(page.locator('.monaco-editor')).toContainText('output reg cold');
 
     await page.getByRole('button', { name: /Re-Run Simulation/i }).click();
-    await expect(page.getByText(/COMPLETED/i)).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByText(/COMPILED \/ TESTBENCH NEEDED/i)).toBeVisible({ timeout: 20_000 });
+    await page.getByRole('button', { name: 'Reset', exact: true }).click();
+    await expect(page.getByText('Editor cleared successfully.')).toBeVisible();
 
     // 3. Verify simulated remote laptop arrives blocked when Cf-Connecting-Ip / tunnel host is present
     const remoteRes = await request.get('/api/access/status', {
@@ -466,6 +469,160 @@ test.describe('VIDORA Full-Stack End-to-End Integration', () => {
       expect(consoleErrors).toEqual([]);
     } finally {
       await request.delete(`/api/projects/${created.id}`).catch(() => {});
+    }
+  });
+
+  test('verifies blank Playground startup, custom Verilog compile/sim without templates, complete Reset persistence isolation, and saved project switching', async ({
+    page,
+    request,
+  }) => {
+    test.setTimeout(120_000);
+    const consoleErrors: string[] = [];
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', (err) => {
+      consoleErrors.push(err.message);
+    });
+
+    const getEditorText = async () =>
+      (await page.locator('.monaco-editor .view-lines').first().innerText()).replace(/[\u00a0\s]+/g, '');
+
+    // 1-2. Open /playground directly -> verify completely blank editor with no forced template
+    await page.goto('/playground');
+    await expect(page.locator('.monaco-editor')).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByLabel('Active Project')).toHaveValue('');
+    expect(await getEditorText()).toBe('');
+
+    // 3-4. Enter a basic custom AND gate module without selecting any template and Compile
+    const andGateCode = [
+      'module and_gate(input a, input b, output y);',
+      '  assign y = a & b;',
+      'endmodule',
+      '',
+    ].join('\n');
+    await page.locator('.monaco-editor .view-lines').first().click();
+    await page.keyboard.insertText(andGateCode);
+    await expect(page.locator('.monaco-editor')).toContainText('module and_gate');
+    await page.getByRole('button', { name: 'Compile', exact: true }).click();
+    await expect(page.getByText(/\[Compile\] SUCCEEDED/i)).toBeVisible({ timeout: 20_000 });
+
+    // Running Simulation on DUT-only code honestly explains a testbench is needed
+    await page.getByRole('button', { name: 'Run Simulation', exact: true }).click();
+    await expect(page.getByText(/COMPILED \/ TESTBENCH NEEDED/i)).toBeVisible({ timeout: 20_000 });
+
+    // 5-6. Replace with custom multi-module design + testbench and Run Simulation
+    const multiModAndTb = [
+      '`timescale 1ns/1ps',
+      'module inv_gate(input a, output y); assign y = ~a; endmodule',
+      'module buf_chain(input a, output y);',
+      '  wire mid;',
+      '  inv_gate u1(.a(a), .y(mid));',
+      '  inv_gate u2(.a(mid), .y(y));',
+      'endmodule',
+      'module tb_buf;',
+      '  reg a = 0; wire y;',
+      '  buf_chain dut(.a(a), .y(y));',
+      '  initial begin',
+      '    $dumpfile("dump.vcd");',
+      '    $dumpvars(0, tb_buf);',
+      '    #5 a = 1; #5 $display("OUT=%b", y); #5 $finish;',
+      '  end',
+      'endmodule',
+      '',
+    ].join('\n');
+    await page.locator('.monaco-editor .view-lines').first().click();
+    await page.keyboard.press('Control+A');
+    await page.keyboard.insertText(multiModAndTb);
+    await page.getByRole('button', { name: 'Run Simulation', exact: true }).click();
+    await expect(page.getByText(/COMPLETED/i)).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByRole('button', { name: 'CSV', exact: true })).toBeVisible();
+
+    // 7-9. Click Reset -> confirm editor is empty, notice displays, waveform cleared, and stays empty after reload
+    await page.getByRole('button', { name: 'Reset', exact: true }).click();
+    await expect(page.getByText('Editor cleared successfully.')).toBeVisible();
+    await expect(page.getByText(/\[Reset\] Editor cleared successfully\./)).toBeVisible();
+    expect(await getEditorText()).toBe('');
+
+    await page.reload();
+    await expect(page.locator('.monaco-editor')).toBeVisible({ timeout: 15_000 });
+    expect(await getEditorText()).toBe('');
+
+    // 14. Test invalid Verilog -> confirm real compiler error displays
+    await page.locator('.monaco-editor .view-lines').first().click();
+    await page.keyboard.insertText('module broken(input a, output y); assign y = a & ; endmodule\n');
+    await page.getByRole('button', { name: 'Compile', exact: true }).click();
+    await expect(page.getByText(/COMPILE_ERROR/i)).toBeVisible({ timeout: 20_000 });
+    await page.getByRole('button', { name: 'Reset', exact: true }).click();
+    expect(await getEditorText()).toBe('');
+
+    // 10-13. Create two distinct saved projects, test Reset doesn't delete saved code, test switching
+    const alphaRes = await request.post('/api/projects', {
+      data: {
+        name: 'E2E_Alpha_Mux',
+        project_type: 'rtl',
+        top_module: 'alpha_mux',
+        language_standard: '2005',
+        files: [
+          {
+            path: 'alpha_mux.v',
+            language: 'verilog',
+            is_entrypoint: true,
+            content: 'module alpha_mux(input a, b, sel, output y); assign y = sel ? b : a; endmodule\n',
+          },
+        ],
+      },
+    });
+    const betaRes = await request.post('/api/projects', {
+      data: {
+        name: 'E2E_Beta_XOR',
+        project_type: 'rtl',
+        top_module: 'beta_xor',
+        language_standard: '2005',
+        files: [
+          {
+            path: 'beta_xor.v',
+            language: 'verilog',
+            is_entrypoint: true,
+            content: 'module beta_xor(input x, y, output z); assign z = x ^ y; endmodule\n',
+          },
+        ],
+      },
+    });
+    expect(alphaRes.ok() && betaRes.ok()).toBeTruthy();
+    const alpha = await alphaRes.json();
+    const beta = await betaRes.json();
+
+    try {
+      await page.goto(`/playground/${alpha.id}`);
+      await expect(page.locator('.monaco-editor')).toContainText('module alpha_mux', { timeout: 15_000 });
+
+      // Reset on saved project clears editor visually without deleting saved code on server
+      await page.getByRole('button', { name: 'Reset', exact: true }).click();
+      await expect(page.getByText('Editor cleared successfully.')).toBeVisible();
+      expect(await getEditorText()).toBe('');
+
+      // Revert to Saved explicitly restores it, and reload keeps DB intact
+      await page.getByRole('button', { name: /Revert to Saved/i }).click();
+      await expect(page.locator('.monaco-editor')).toContainText('module alpha_mux');
+
+      await page.getByRole('button', { name: 'Reset', exact: true }).click();
+      await page.reload();
+      await expect(page.locator('.monaco-editor')).toContainText('module alpha_mux', { timeout: 15_000 });
+
+      // Switch between two saved projects cleanly
+      await page.getByLabel('Active Project').selectOption(beta.id);
+      await expect(page.locator('.monaco-editor')).toContainText('module beta_xor', { timeout: 15_000 });
+      await expect(page.locator('.monaco-editor')).not.toContainText('alpha_mux');
+
+      await page.getByLabel('Active Project').selectOption(alpha.id);
+      await expect(page.locator('.monaco-editor')).toContainText('module alpha_mux', { timeout: 15_000 });
+      await expect(page.locator('.monaco-editor')).not.toContainText('beta_xor');
+
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      await request.delete(`/api/projects/${alpha.id}`).catch(() => {});
+      await request.delete(`/api/projects/${beta.id}`).catch(() => {});
     }
   });
 });

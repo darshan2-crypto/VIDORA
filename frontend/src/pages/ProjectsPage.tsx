@@ -30,7 +30,7 @@ export const ProjectsPage: React.FC = () => {
   const [newName, setNewName] = useState('');
   const [newDesc, setNewDesc] = useState('');
   const [newType, setNewType] = useState<'rtl' | 'circuit' | 'learning'>('rtl');
-  const [newTemplate, setNewTemplate] = useState('basic_module');
+  const [newTemplate, setNewTemplate] = useState('blank');
   const [newStd, setNewStd] = useState(user?.settings.verilogStandard || '2005');
   const [deleteTarget, setDeleteTarget] = useState<Project | null>(null);
   const [renameTarget, setRenameTarget] = useState<Project | null>(null);
@@ -400,13 +400,14 @@ export const ProjectsPage: React.FC = () => {
               </div>
               {newType !== 'circuit' && (
                 <div>
-                  <label htmlFor="proj-create-tpl" className="block text-xs text-slate-300 mb-1">Starter Template</label>
+                  <label htmlFor="proj-create-tpl" className="block text-xs text-slate-300 mb-1">Starter Template (Optional)</label>
                   <select
                     id="proj-create-tpl"
                     value={newTemplate}
                     onChange={(e) => setNewTemplate(e.target.value)}
                     className="w-full px-2.5 py-1.5 rounded bg-[#0d1117] border border-[#263042] text-xs text-slate-100"
                   >
+                    <option value="blank">Blank RTL Project (Empty Editor)</option>
                     {templates.map((t) => (
                       <option key={t.id} value={t.id}>
                         {t.name}

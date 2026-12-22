@@ -124,11 +124,21 @@ def create_project(payload: ProjectCreate, db: Session = Depends(get_db), curren
         if not top_module:
             top_module = "tb_top"
     elif payload.template:
-        if payload.template not in TEMPLATES:
-            raise HTTPException(status_code=400, detail=f"Unknown project template: '{payload.template}'.")
-        tpl = TEMPLATES[payload.template]
-        top_module = top_module or tpl["top_module"]
-        initial_files = tpl["files"]
+        if payload.template == "blank":
+            initial_files = [
+                {
+                    "path": "main.v",
+                    "content": "",
+                    "language": "verilog",
+                    "is_entrypoint": True,
+                }
+            ]
+        else:
+            if payload.template not in TEMPLATES:
+                raise HTTPException(status_code=400, detail=f"Unknown project template: '{payload.template}'.")
+            tpl = TEMPLATES[payload.template]
+            top_module = top_module or tpl["top_module"]
+            initial_files = tpl["files"]
     elif payload.project_type == "circuit":
         top_module = top_module or "visual_circuit"
         default_circuit = {
@@ -153,9 +163,14 @@ def create_project(payload: ProjectCreate, db: Session = Depends(get_db), curren
             }
         ]
     else:
-        tpl = TEMPLATES["basic_module"]
-        top_module = top_module or tpl["top_module"]
-        initial_files = tpl["files"]
+        initial_files = [
+            {
+                "path": "main.v",
+                "content": "",
+                "language": "verilog",
+                "is_entrypoint": True,
+            }
+        ]
 
     proj = Project(
         user_id=current_user.id,

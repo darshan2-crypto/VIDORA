@@ -15,6 +15,7 @@ import {
   FolderPlus,
   GitBranch,
   Hammer,
+  History,
   ListChecks,
   PanelBottomClose,
   PanelBottomOpen,
@@ -25,6 +26,7 @@ import {
   Square,
   Terminal,
   Trash2,
+  Wand2,
   Wrench,
   X,
   XCircle,
@@ -34,8 +36,9 @@ import { DebugAssistantPanel } from '@/components/debug/DebugAssistantPanel';
 import { WaveformViewer } from '@/components/waveform/WaveformViewer';
 import { api } from '@/services/api';
 import { useAuthStore } from '@/stores/useAuthStore';
-import { useIdeStore } from '@/stores/useIdeStore';
+import { getEffectiveFileContent, useIdeStore } from '@/stores/useIdeStore';
 import type { TemplateItem } from '@/types';
+import { formatVerilogSource } from '@/utils/verilogFormatter';
 import {
   extractVerilogModules,
   extractVerilogSignals,
@@ -63,9 +66,14 @@ export const PlaygroundPage: React.FC = () => {
   const {
     projects,
     activeProject,
+    scratchSessionId,
+    scratchFiles,
+    scratchTopModule,
+    scratchStandard,
     openFileIds,
     activeFileId,
     unsavedContent,
+    clearedFileIds,
     compiling,
     simulating,
     lastSimulation,
@@ -74,9 +82,11 @@ export const PlaygroundPage: React.FC = () => {
     waveform,
     bottomTab,
     error: ideError,
-    openProject,
+    editorNotice,
+    openBlankPlayground,
     openSimulation,
     createAndOpenProject,
+    saveBlankWorkspaceAsProject,
     selectFileTab,
     closeFileTab,
     updateBuffer,
@@ -89,10 +99,13 @@ export const PlaygroundPage: React.FC = () => {
     compileProject,
     runSimulation,
     stopSimulation,
+    resetEditorAndSession,
+    revertActiveFileToSaved,
     resetSimulationState,
     clearConsole,
+    clearEditorNotice,
     setBottomTab,
-    ensureDefaultPlaygroundProject,
+    refreshSyncedRtlFromWorkspace,
   } = useIdeStore();
 
   const initialLayout = useMemo(() => loadSavedLayout(), []);
@@ -110,7 +123,9 @@ export const PlaygroundPage: React.FC = () => {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [showNewProjModal, setShowNewProjModal] = useState(false);
   const [newProjName, setNewProjName] = useState('');
-  const [newProjTpl, setNewProjTpl] = useState('half_adder');
+  const [newProjTpl, setNewProjTpl] = useState('blank');
+  const [showSaveBlankModal, setShowSaveBlankModal] = useState(false);
+  const [saveBlankName, setSaveBlankName] = useState('');
   const [insertTplId, setInsertTplId] = useState('');
   const [simOsMode, setSimOsMode] = useState<'auto' | 'wsl' | 'native' | 'docker'>('auto');
   const [localDiagnostics, setLocalDiagnostics] = useState(diagnostics);
@@ -145,8 +160,8 @@ export const PlaygroundPage: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    setTopModuleDraft(activeProject?.topModule || '');
-  }, [activeProject?.id, activeProject?.topModule]);
+    setTopModuleDraft(activeProject ? activeProject.topModule || '' : scratchTopModule);
+  }, [activeProject, scratchTopModule]);
 
   useEffect(() => {
     if (user?.settings) {
@@ -156,7 +171,10 @@ export const PlaygroundPage: React.FC = () => {
   }, [user?.settings?.editorFontSize, user?.settings?.theme]);
 
   useEffect(() => {
-    ensureDefaultPlaygroundProject(projectId).then(() => {
+    const loader = projectId
+      ? useIdeStore.getState().openProject(projectId)
+      : openBlankPlayground(user?.settings.verilogStandard || '2005');
+    loader.then(() => {
       if (simParam) {
         openSimulation(simParam);
         const next = new URLSearchParams(searchParams);
@@ -164,12 +182,22 @@ export const PlaygroundPage: React.FC = () => {
         setSearchParams(next, { replace: true });
       }
     });
-  }, [projectId, simParam, ensureDefaultPlaygroundProject, openSimulation, searchParams, setSearchParams]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId, simParam]);
+
+  useEffect(() => {
+    if (!editorNotice) return;
+    const t = setTimeout(() => {
+      clearEditorNotice();
+    }, 5000);
+    return () => clearTimeout(t);
+  }, [editorNotice, clearEditorNotice]);
 
   useEffect(() => {
     const onEsc = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setShowNewProjModal(false);
+        setShowSaveBlankModal(false);
         setRenamingId(null);
         setConfirmDeleteId(null);
       }
@@ -178,29 +206,35 @@ export const PlaygroundPage: React.FC = () => {
     return () => window.removeEventListener('keydown', onEsc);
   }, []);
 
-  // Autosave when enabled
+  // Autosave only for existing saved projects and never overwrite Reset/cleared buffers
   const autosaveEnabled = user?.settings.autosaveEnabled ?? true;
   const autosaveMs = user?.settings.autosaveIntervalMs ?? 2000;
   useEffect(() => {
-    if (!autosaveEnabled) return;
-    if (Object.keys(unsavedContent).length === 0) return;
+    if (!autosaveEnabled || !activeProject) return;
+    const dirtyNonCleared = Object.keys(unsavedContent).filter((fid) => !clearedFileIds[fid]);
+    if (dirtyNonCleared.length === 0) return;
     const timer = setTimeout(() => {
       saveAllDirty();
     }, autosaveMs);
     return () => clearTimeout(timer);
-  }, [unsavedContent, autosaveEnabled, autosaveMs, saveAllDirty]);
+  }, [activeProject, unsavedContent, clearedFileIds, autosaveEnabled, autosaveMs, saveAllDirty]);
 
-  const files = activeProject?.files ?? [];
+  const files = activeProject ? (activeProject.files ?? []) : scratchFiles;
   const activeFile = files.find((f) => f.id === activeFileId) ?? null;
-  const activeCode = activeFile ? (unsavedContent[activeFile.id] ?? activeFile.content) : '';
-  const hasAnyDirty = Object.keys(unsavedContent).length > 0;
+  const activeCode = getEffectiveFileContent(activeFile, unsavedContent, clearedFileIds);
+  const hasAnyDirty = activeProject
+    ? Object.keys(unsavedContent).some((fid) => !clearedFileIds[fid])
+    : files.some((f) => getEffectiveFileContent(f, unsavedContent, clearedFileIds).trim().length > 0);
+  const activeFileModifiedOrCleared = Boolean(
+    activeProject && activeFile && (activeFile.id in unsavedContent || clearedFileIds[activeFile.id]),
+  );
 
   const parsedModules = useMemo(() => {
     return files.flatMap((f) => {
-      const src = unsavedContent[f.id] ?? f.content;
+      const src = getEffectiveFileContent(f, unsavedContent, clearedFileIds);
       return extractVerilogModules(src).map((m) => ({ ...m, filePath: f.path }));
     });
-  }, [files, unsavedContent]);
+  }, [files, unsavedContent, clearedFileIds]);
 
   const parsedSignals = useMemo(() => extractVerilogSignals(activeCode), [activeCode]);
 
@@ -238,8 +272,13 @@ export const PlaygroundPage: React.FC = () => {
     monaco.editor.setTheme(user?.settings.theme || 'verilogtutor-dark');
     editorRef.current = editor;
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
-      const id = useIdeStore.getState().activeFileId;
-      if (id) useIdeStore.getState().saveFile(id);
+      const st = useIdeStore.getState();
+      if (!st.activeProject) {
+        setSaveBlankName('My Verilog Project');
+        setShowSaveBlankModal(true);
+        return;
+      }
+      if (st.activeFileId) st.saveFile(st.activeFileId);
     });
   };
 
@@ -269,10 +308,12 @@ export const PlaygroundPage: React.FC = () => {
   };
 
   const handleReanalyze = async () => {
-    if (!activeProject) return;
     setActionError(null);
     try {
-      const payloadFiles = files.map((f) => ({ path: f.path, content: unsavedContent[f.id] ?? f.content }));
+      const payloadFiles = files.map((f) => ({
+        path: f.path,
+        content: getEffectiveFileContent(f, unsavedContent, clearedFileIds),
+      }));
       const res = await api.analyzeDebug({
         files: payloadFiles,
         compile_stderr: lastSimulation?.result.compileStderr || '',
@@ -293,11 +334,7 @@ export const PlaygroundPage: React.FC = () => {
     setActionError(null);
     try {
       const lang = trimmed.endsWith('.sv') || trimmed.endsWith('.svh') ? 'systemverilog' : trimmed.endsWith('.md') ? 'markdown' : 'verilog';
-      const starter =
-        trimmed.endsWith('.v') || trimmed.endsWith('.sv')
-          ? `\`timescale 1ns/1ps\n\nmodule ${trimmed.replace(/\.(v|sv)$/, '').replace(/[^a-zA-Z0-9_]/g, '_')} (\n\n);\n\nendmodule\n`
-          : '';
-      await addFile(trimmed, starter, lang);
+      await addFile(trimmed, '', lang);
       setNewFileName('');
       setNewFilePrompt(false);
     } catch (err) {
@@ -308,11 +345,13 @@ export const PlaygroundPage: React.FC = () => {
   const handleInsertTemplateIntoProject = async (tplId: string) => {
     setInsertTplId('');
     const tpl = templates.find((t) => t.id === tplId);
-    if (!tpl || !activeProject) return;
+    if (!tpl) return;
     setActionError(null);
     try {
+      const st = useIdeStore.getState();
+      const currentFiles = st.activeProject ? (st.activeProject.files || []) : st.scratchFiles;
       for (const f of tpl.files) {
-        const existingPaths = new Set((useIdeStore.getState().activeProject?.files || []).map((x) => x.path));
+        const existingPaths = new Set(currentFiles.map((x) => x.path));
         let targetPath = f.path;
         if (existingPaths.has(targetPath)) {
           const dot = targetPath.lastIndexOf('.');
@@ -330,7 +369,7 @@ export const PlaygroundPage: React.FC = () => {
     if (!newProjName.trim()) return;
     setActionError(null);
     try {
-      await createAndOpenProject({
+      const created = await createAndOpenProject({
         name: newProjName.trim(),
         project_type: 'rtl',
         template: newProjTpl,
@@ -338,9 +377,38 @@ export const PlaygroundPage: React.FC = () => {
       });
       setShowNewProjModal(false);
       setNewProjName('');
+      navigate(`/playground/${created.id}`);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Failed to create project.');
     }
+  };
+
+  const handleSaveBlankProject = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!saveBlankName.trim()) return;
+    setActionError(null);
+    try {
+      const created = await saveBlankWorkspaceAsProject(saveBlankName.trim());
+      setShowSaveBlankModal(false);
+      setSaveBlankName('');
+      navigate(`/playground/${created.id}`);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to save workspace as project.');
+    }
+  };
+
+  const handleResetAll = () => {
+    resetEditorAndSession();
+    if (editorRef.current) {
+      editorRef.current.setValue('');
+    }
+  };
+
+  const handleFormatActive = () => {
+    if (!activeFile) return;
+    if (!activeCode.trim()) return;
+    const formatted = formatVerilogSource(activeCode);
+    updateBuffer(activeFile.id, formatted);
   };
 
   return (
@@ -361,9 +429,13 @@ export const PlaygroundPage: React.FC = () => {
             <select
               aria-label="Active Project"
               value={activeProject?.id || ''}
-              onChange={(e) => e.target.value && openProject(e.target.value)}
-              className="px-2 py-1 rounded bg-[#0d1117] border border-[#263042] text-xs font-medium text-slate-100 max-w-[180px]"
+              onChange={(e) => {
+                const nextId = e.target.value;
+                navigate(nextId ? `/playground/${nextId}` : '/playground');
+              }}
+              className="px-2 py-1 rounded bg-[#0d1117] border border-[#263042] text-xs font-medium text-slate-100 max-w-[190px]"
             >
+              <option value="">Blank RTL Workspace</option>
               {projects
                 .filter((p) => p.projectType !== 'circuit')
                 .map((p) => (
@@ -375,25 +447,26 @@ export const PlaygroundPage: React.FC = () => {
 
             <button
               type="button"
-              onClick={() => setShowNewProjModal(true)}
-              title="New RTL Project from Template"
+              onClick={() => {
+                setNewProjTpl('blank');
+                setShowNewProjModal(true);
+              }}
+              title="Create New RTL Project"
               className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#263042] text-xs text-slate-300 hover:text-cyan-300"
             >
               <FolderPlus className="w-3.5 h-3.5" />
               <span className="hidden xl:inline">New Project</span>
             </button>
 
-            {activeProject && (
-              <select
-                aria-label="HDL Standard"
-                value={activeProject.languageStandard}
-                onChange={(e) => updateProjectMeta({ language_standard: e.target.value })}
-                className="px-2 py-1 rounded bg-[#0d1117] border border-[#263042] text-[11px] font-mono text-cyan-300"
-              >
-                <option value="2005">Verilog-2005</option>
-                <option value="2012">SystemVerilog (-g2012)</option>
-              </select>
-            )}
+            <select
+              aria-label="HDL Standard"
+              value={activeProject ? activeProject.languageStandard : scratchStandard}
+              onChange={(e) => updateProjectMeta({ language_standard: e.target.value })}
+              className="px-2 py-1 rounded bg-[#0d1117] border border-[#263042] text-[11px] font-mono text-cyan-300"
+            >
+              <option value="2005">Verilog-2005</option>
+              <option value="2012">SystemVerilog (-g2012)</option>
+            </select>
 
             <select
               aria-label="Simulator OS Backend"
@@ -421,11 +494,19 @@ export const PlaygroundPage: React.FC = () => {
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
-              onClick={() => saveAllDirty()}
+              onClick={() => {
+                if (!activeProject) {
+                  const firstMod = parsedModules[0]?.name;
+                  setSaveBlankName(firstMod ? `${firstMod}_project` : 'My Verilog Project');
+                  setShowSaveBlankModal(true);
+                } else {
+                  saveAllDirty();
+                }
+              }}
               disabled={!hasAnyDirty}
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[#263042] text-xs text-slate-200 hover:border-cyan-500/40 disabled:opacity-40"
             >
-              <Save className="w-3.5 h-3.5" /> Save{hasAnyDirty ? ' *' : ''}
+              <Save className="w-3.5 h-3.5" /> Save{activeProject && hasAnyDirty ? ' *' : ''}
             </button>
 
             <button
@@ -434,7 +515,7 @@ export const PlaygroundPage: React.FC = () => {
                 setShowBottom(true);
                 compileProject();
               }}
-              disabled={compiling || simulating || !activeProject}
+              disabled={compiling || simulating}
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#1c2432] border border-cyan-500/40 text-cyan-200 text-xs font-medium hover:bg-cyan-500/20 disabled:opacity-50"
             >
               <Hammer className="w-3.5 h-3.5" />
@@ -447,7 +528,7 @@ export const PlaygroundPage: React.FC = () => {
                 setShowBottom(true);
                 runSimulation();
               }}
-              disabled={compiling || simulating || !activeProject}
+              disabled={compiling || simulating}
               className="inline-flex items-center gap-1 px-3 py-1 rounded bg-emerald-500 text-slate-950 text-xs font-semibold hover:bg-emerald-400 disabled:opacity-50"
             >
               <Play className="w-3.5 h-3.5" />
@@ -465,11 +546,31 @@ export const PlaygroundPage: React.FC = () => {
 
             <button
               type="button"
-              onClick={resetSimulationState}
-              title="Reset simulation and waveform state"
-              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#263042] text-slate-300 text-xs hover:text-amber-300"
+              onClick={handleResetAll}
+              title="Clear active editor content, console, and simulation session"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-amber-500/40 text-amber-200 text-xs hover:bg-amber-500/15"
             >
               <RotateCcw className="w-3.5 h-3.5" /> Reset
+            </button>
+
+            {activeFileModifiedOrCleared && (
+              <button
+                type="button"
+                onClick={() => revertActiveFileToSaved()}
+                title="Restore last saved file content"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-cyan-500/30 text-cyan-200 text-xs hover:bg-cyan-500/15"
+              >
+                <History className="w-3.5 h-3.5" /> Revert to Saved
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={resetSimulationState}
+              title="Reset simulation output and waveform buffer only"
+              className="px-2 py-1 rounded border border-[#263042] text-slate-300 text-xs hover:text-amber-300"
+            >
+              Reset Sim
             </button>
 
             <button
@@ -482,7 +583,10 @@ export const PlaygroundPage: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={() => navigate('/circuit?sync=rtl')}
+              onClick={() => {
+                refreshSyncedRtlFromWorkspace();
+                navigate('/circuit?sync=rtl');
+              }}
               title="Generate Visual Circuit from this Verilog code"
               className="inline-flex items-center gap-1 px-2 py-1 rounded border border-amber-500/40 bg-amber-500/10 text-amber-200 text-xs hover:bg-amber-500/20"
             >
@@ -490,7 +594,10 @@ export const PlaygroundPage: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={() => navigate('/fsm?sync=rtl')}
+              onClick={() => {
+                refreshSyncedRtlFromWorkspace();
+                navigate('/fsm?sync=rtl');
+              }}
               title="Generate FSM Diagram from this Verilog code"
               className="inline-flex items-center gap-1 px-2 py-1 rounded border border-cyan-500/40 bg-cyan-500/10 text-cyan-200 text-xs hover:bg-cyan-500/20"
             >
@@ -500,6 +607,15 @@ export const PlaygroundPage: React.FC = () => {
 
           {/* Editor Controls & Panel Toggles */}
           <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={handleFormatActive}
+              disabled={!activeFile || !activeCode.trim()}
+              title="Format Verilog Code"
+              className="p-1 rounded border border-[#263042] text-slate-300 hover:text-cyan-300 disabled:opacity-40"
+            >
+              <Wand2 className="w-3.5 h-3.5" />
+            </button>
             <button
               type="button"
               onClick={() => editorRef.current?.getAction('actions.find')?.run()}
@@ -540,6 +656,15 @@ export const PlaygroundPage: React.FC = () => {
             </button>
           </div>
         </div>
+
+        {editorNotice && (
+          <div role="status" className="px-3 py-1.5 bg-emerald-500/10 border-b border-emerald-500/40 text-xs text-emerald-200 flex items-center justify-between gap-2">
+            <span>{editorNotice}</span>
+            <button type="button" aria-label="Dismiss notice" onClick={() => clearEditorNotice()} className="text-emerald-300 hover:text-white">
+              ×
+            </button>
+          </div>
+        )}
 
         {(ideError || actionError) && (
           <div className="px-3 py-1.5 bg-rose-500/10 border-b border-rose-500/40 text-xs text-rose-200 flex items-center justify-between gap-2">
@@ -586,7 +711,7 @@ export const PlaygroundPage: React.FC = () => {
 
                 <div className="flex-1 overflow-y-auto py-1">
                   {files.map((f) => {
-                    const dirty = f.id in unsavedContent;
+                    const dirty = (f.id in unsavedContent && !clearedFileIds[f.id]) || Boolean(clearedFileIds[f.id]);
                     const isActive = f.id === activeFileId;
                     return (
                       <div
@@ -689,38 +814,39 @@ export const PlaygroundPage: React.FC = () => {
                   })}
                 </div>
 
-                {activeProject && (
-                  <div className="p-2.5 border-t border-[#263042] text-[11px] text-slate-400 space-y-2">
-                    <select
-                      aria-label="Insert Template Files"
-                      value={insertTplId}
-                      onChange={(e) => e.target.value && handleInsertTemplateIntoProject(e.target.value)}
-                      className="w-full px-2 py-1 rounded bg-[#0d1117] border border-[#263042] text-[11px] text-slate-300"
-                    >
-                      <option value="">+ Insert Template Files...</option>
-                      {templates.map((t) => (
-                        <option key={t.id} value={t.id}>
-                          {t.name}
-                        </option>
-                      ))}
-                    </select>
-                    <div className="flex items-center justify-between">
-                      <label htmlFor="pg-top-module" className="text-slate-400">Top Module</label>
-                      <input
-                        id="pg-top-module"
-                        type="text"
-                        value={topModuleDraft}
-                        onChange={(e) => {
-                          const v = e.target.value;
-                          setTopModuleDraft(v);
-                          if (topDebounceRef.current) clearTimeout(topDebounceRef.current);
-                          topDebounceRef.current = setTimeout(() => {
-                            updateProjectMeta({ top_module: v }).catch(() => {});
-                          }, 450);
-                        }}
-                        className="w-28 px-1.5 py-0.5 rounded bg-[#0d1117] border border-[#263042] font-mono text-slate-200 text-right"
-                      />
-                    </div>
+                <div className="p-2.5 border-t border-[#263042] text-[11px] text-slate-400 space-y-2">
+                  <select
+                    aria-label="Insert Template Files"
+                    value={insertTplId}
+                    onChange={(e) => e.target.value && handleInsertTemplateIntoProject(e.target.value)}
+                    className="w-full px-2 py-1 rounded bg-[#0d1117] border border-[#263042] text-[11px] text-slate-300"
+                  >
+                    <option value="">+ Insert Template Files (Optional)...</option>
+                    {templates.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name}
+                      </option>
+                    ))}
+                  </select>
+                  <div className="flex items-center justify-between">
+                    <label htmlFor="pg-top-module" className="text-slate-400">Top Module</label>
+                    <input
+                      id="pg-top-module"
+                      type="text"
+                      placeholder="auto"
+                      value={topModuleDraft}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        setTopModuleDraft(v);
+                        if (topDebounceRef.current) clearTimeout(topDebounceRef.current);
+                        topDebounceRef.current = setTimeout(() => {
+                          updateProjectMeta({ top_module: v }).catch(() => {});
+                        }, 450);
+                      }}
+                      className="w-28 px-1.5 py-0.5 rounded bg-[#0d1117] border border-[#263042] font-mono text-slate-200 text-right"
+                    />
+                  </div>
+                  {activeProject && (
                     <button
                       type="button"
                       onClick={async () => {
@@ -734,8 +860,8 @@ export const PlaygroundPage: React.FC = () => {
                     >
                       <Download className="w-3 h-3" /> Export Project ZIP
                     </button>
-                  </div>
-                )}
+                  )}
+                </div>
               </aside>
               <div
                 role="separator"
@@ -753,7 +879,7 @@ export const PlaygroundPage: React.FC = () => {
                 const file = files.find((f) => f.id === fid);
                 if (!file) return null;
                 const active = fid === activeFileId;
-                const dirty = fid in unsavedContent;
+                const dirty = (fid in unsavedContent && !clearedFileIds[fid]) || Boolean(clearedFileIds[fid]);
                 return (
                   <div
                     key={fid}
@@ -782,8 +908,11 @@ export const PlaygroundPage: React.FC = () => {
               {activeFile ? (
                 <Editor
                   height="100%"
-                  path={`${activeProject?.id || 'proj'}/${activeFile.path}`}
-                  keepCurrentModel
+                  path={
+                    activeProject
+                      ? `saved/${activeProject.id}/${activeFile.id}/${activeFile.path}`
+                      : `blank/${scratchSessionId}/${activeFile.id}/${activeFile.path}`
+                  }
                   language={activeFile.path.endsWith('.json') ? 'json' : activeFile.path.endsWith('.md') ? 'markdown' : 'verilog'}
                   value={activeCode}
                   theme={localTheme}
@@ -864,8 +993,18 @@ export const PlaygroundPage: React.FC = () => {
 
                     <div className="flex items-center gap-2 text-[11px] font-mono">
                       {lastSimulation && (
-                        <span className={lastSimulation.result.success ? 'text-emerald-400' : 'text-rose-400'}>
-                          {lastSimulation.status.toUpperCase()} ({lastSimulation.result.durationMs} ms)
+                        <span
+                          className={
+                            lastSimulation.status === 'testbench_required'
+                              ? 'text-amber-300'
+                              : lastSimulation.result.success
+                                ? 'text-emerald-400'
+                                : 'text-rose-400'
+                          }
+                        >
+                          {lastSimulation.status === 'testbench_required'
+                            ? `COMPILED / TESTBENCH NEEDED (${lastSimulation.result.durationMs} ms)`
+                            : `${lastSimulation.status.toUpperCase()} (${lastSimulation.result.durationMs} ms)`}
                         </span>
                       )}
                     </div>
@@ -927,7 +1066,10 @@ export const PlaygroundPage: React.FC = () => {
                         diagnostics={localDiagnostics}
                         activeFilePath={activeFile?.path || null}
                         activeFileContent={activeCode}
-                        contextFiles={files.map((f) => ({ path: f.path, content: unsavedContent[f.id] ?? f.content }))}
+                        contextFiles={files.map((f) => ({
+                          path: f.path,
+                          content: getEffectiveFileContent(f, unsavedContent, clearedFileIds),
+                        }))}
                         compileStderr={lastSimulation?.result.compileStderr || ''}
                         simStderr={lastSimulation?.result.simStderr || ''}
                         simStdout={lastSimulation?.result.simStdout || ''}
@@ -1072,11 +1214,11 @@ export const PlaygroundPage: React.FC = () => {
           )}
         </div>
 
-        {/* Template Project Modal */}
+        {/* New Project Modal */}
         {showNewProjModal && (
-          <div role="dialog" aria-modal="true" aria-label="Create RTL Project from Template" className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
+          <div role="dialog" aria-modal="true" aria-label="Create New RTL Project" className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
             <form onSubmit={handleCreateTemplateProj} className="w-full max-w-md rounded-lg border border-[#263042] bg-[#111827] p-5 space-y-4">
-              <h2 className="text-sm font-bold text-slate-100">Create RTL Project from Template</h2>
+              <h2 className="text-sm font-bold text-slate-100">Create New RTL Project</h2>
               <div>
                 <label htmlFor="pg-tpl-proj-name" className="block text-xs text-slate-300 mb-1">Project Name</label>
                 <input
@@ -1085,18 +1227,19 @@ export const PlaygroundPage: React.FC = () => {
                   required
                   value={newProjName}
                   onChange={(e) => setNewProjName(e.target.value)}
-                  placeholder="e.g. FSM Sequence Detector"
+                  placeholder="e.g. Custom ALU Design"
                   className="w-full px-3 py-1.5 rounded bg-[#0d1117] border border-[#263042] text-xs"
                 />
               </div>
               <div>
-                <label htmlFor="pg-tpl-select" className="block text-xs text-slate-300 mb-1">Template</label>
+                <label htmlFor="pg-tpl-select" className="block text-xs text-slate-300 mb-1">Starter Content (Optional)</label>
                 <select
                   id="pg-tpl-select"
                   value={newProjTpl}
                   onChange={(e) => setNewProjTpl(e.target.value)}
                   className="w-full px-2.5 py-1.5 rounded bg-[#0d1117] border border-[#263042] text-xs"
                 >
+                  <option value="blank">Blank RTL Project (Empty Editor)</option>
                   {templates.map((t) => (
                     <option key={t.id} value={t.id}>
                       {t.name}
@@ -1110,6 +1253,35 @@ export const PlaygroundPage: React.FC = () => {
                 </button>
                 <button type="submit" className="px-4 py-1.5 rounded bg-cyan-500 text-slate-950 text-xs font-semibold">
                   Create Project
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
+
+        {/* Save Blank Workspace as Project Modal */}
+        {showSaveBlankModal && (
+          <div role="dialog" aria-modal="true" aria-label="Save Workspace as Project" className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
+            <form onSubmit={handleSaveBlankProject} className="w-full max-w-md rounded-lg border border-[#263042] bg-[#111827] p-5 space-y-4">
+              <h2 className="text-sm font-bold text-slate-100">Save Workspace as Project</h2>
+              <div>
+                <label htmlFor="pg-save-blank-name" className="block text-xs text-slate-300 mb-1">Project Name</label>
+                <input
+                  id="pg-save-blank-name"
+                  type="text"
+                  required
+                  value={saveBlankName}
+                  onChange={(e) => setSaveBlankName(e.target.value)}
+                  placeholder="e.g. Custom AND Gate"
+                  className="w-full px-3 py-1.5 rounded bg-[#0d1117] border border-[#263042] text-xs"
+                />
+              </div>
+              <div className="flex justify-end gap-2">
+                <button type="button" onClick={() => setShowSaveBlankModal(false)} className="px-3 py-1.5 rounded border border-[#263042] text-xs">
+                  Cancel
+                </button>
+                <button type="submit" className="px-4 py-1.5 rounded bg-cyan-500 text-slate-950 text-xs font-semibold">
+                  Save Project
                 </button>
               </div>
             </form>

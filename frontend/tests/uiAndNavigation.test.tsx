@@ -1,10 +1,16 @@
 import React from 'react';
 import { describe, expect, it, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { act, render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { DashboardPage } from '@/pages/DashboardPage';
 import { LandingPage } from '@/pages/LandingPage';
-import { resolveTopModuleForExecution } from '@/stores/useIdeStore';
+import {
+  getEffectiveFileContent,
+  hasRunnableTestbench,
+  resolveTopModuleForExecution,
+  useIdeStore,
+} from '@/stores/useIdeStore';
+import { api } from '@/services/api';
 import { WaveformViewer } from '@/components/waveform/WaveformViewer';
 import { parseVcdClient } from '@/engines/waveform/vcdParser';
 import { FsmVisualizerPage } from '@/pages/FsmVisualizerPage';
@@ -41,6 +47,10 @@ vi.mock('@/services/api', () => ({
     }),
     createProject: vi.fn(),
     listProjects: vi.fn().mockResolvedValue({ projects: [] }),
+    getProject: vi.fn(),
+    updateFile: vi.fn(),
+    compileHdl: vi.fn(),
+    runHdl: vi.fn(),
     dashboard: vi.fn().mockResolvedValue({
       user: {
         id: 'u1',
@@ -142,5 +152,137 @@ b1111 "
     expect(resolveTopModuleForExecution('tb_top', files, 'f_tb')).toBe('tb_shift_add_multiplier');
     expect(resolveTopModuleForExecution('tb_top', files, 'f_dut')).toBe('tb_shift_add_multiplier');
     expect(resolveTopModuleForExecution('tb_top', files, 'f_old_tb')).toBe('tb_top');
+  });
+
+  it('opens blank playground without auto-loading templates, handles Reset without corrupting saved projects, and detects missing testbenches', async () => {
+    vi.mocked(api.listProjects).mockResolvedValue({
+      projects: [
+        {
+          id: 'p_saved_1',
+          userId: 'u1',
+          name: 'Saved Adder',
+          description: '',
+          projectType: 'rtl',
+          topModule: 'adder',
+          languageStandard: '2005',
+          metadataJson: '{}',
+          isArchived: false,
+          fileCount: 1,
+          createdAt: '',
+          updatedAt: '',
+        },
+      ],
+    });
+    localStorage.setItem(
+      'vidora_synced_rtl_v1',
+      JSON.stringify({ projectId: 'stale', projectName: 'Stale', filePath: 'stale.v', content: 'module stale; endmodule', files: [], version: 9 }),
+    );
+
+    await act(async () => {
+      await useIdeStore.getState().openBlankPlayground('2005');
+    });
+
+    const st0 = useIdeStore.getState();
+    expect(st0.activeProject).toBeNull();
+    expect(st0.scratchFiles).toHaveLength(1);
+    expect(st0.scratchFiles[0].content).toBe('');
+    expect(st0.syncedRtl).toBeNull();
+    expect(localStorage.getItem('vidora_synced_rtl_v1')).toBeNull();
+
+    // Custom DUT without testbench compiles genuinely and reports testbench needed on Run Simulation
+    act(() => {
+      st0.updateBuffer(st0.activeFileId!, 'module and_gate(input a, b, output y); assign y = a & b; endmodule');
+    });
+    expect(hasRunnableTestbench([{ path: 'main.v', content: useIdeStore.getState().scratchFiles[0].content }])).toBe(false);
+
+    vi.mocked(api.compileHdl).mockResolvedValueOnce({
+      id: 'sim_1',
+      projectId: null,
+      engine: 'iverilog',
+      status: 'compiled',
+      topModule: 'and_gate',
+      standard: '2005',
+      createdAt: '',
+      finishedAt: '',
+      result: {
+        success: true,
+        exitCode: 0,
+        compileStdout: '',
+        compileStderr: '',
+        simStdout: '',
+        simStderr: '',
+        diagnostics: [],
+        hasWaveform: false,
+        waveformSummary: {},
+        durationMs: 12,
+      },
+      waveform: null,
+    });
+
+    await act(async () => {
+      await useIdeStore.getState().runSimulation();
+    });
+    expect(api.compileHdl).toHaveBeenCalledTimes(1);
+    expect(api.runHdl).not.toHaveBeenCalled();
+    expect(useIdeStore.getState().lastSimulation?.status).toBe('testbench_required');
+
+    // Open saved project -> Reset clears editor without touching saved DB -> Revert to Saved restores it
+    vi.mocked(api.getProject).mockResolvedValueOnce({
+      id: 'p_saved_1',
+      userId: 'u1',
+      name: 'Saved Adder',
+      description: '',
+      projectType: 'rtl',
+      topModule: 'adder',
+      languageStandard: '2005',
+      metadataJson: '{}',
+      isArchived: false,
+      fileCount: 1,
+      createdAt: '',
+      updatedAt: '',
+      files: [
+        {
+          id: 'f_saved_1',
+          projectId: 'p_saved_1',
+          path: 'adder.v',
+          content: 'module adder(input a, b, output s); assign s = a ^ b; endmodule',
+          language: 'verilog',
+          isEntrypoint: true,
+          createdAt: '',
+          updatedAt: '',
+        },
+      ],
+    });
+
+    await act(async () => {
+      await useIdeStore.getState().openProject('p_saved_1');
+    });
+    expect(useIdeStore.getState().activeProject?.id).toBe('p_saved_1');
+
+    act(() => {
+      useIdeStore.getState().resetEditorAndSession();
+    });
+    const afterReset = useIdeStore.getState();
+    const activeSavedFile = afterReset.activeProject?.files?.[0];
+    expect(getEffectiveFileContent(activeSavedFile, afterReset.unsavedContent, afterReset.clearedFileIds)).toBe('');
+    expect(afterReset.editorNotice).toBe('Editor cleared successfully.');
+    expect(afterReset.lastSimulation).toBeNull();
+    expect(afterReset.waveform).toBeNull();
+    expect(api.updateFile).not.toHaveBeenCalled();
+
+    // Save All Dirty must not overwrite saved file after Reset
+    await act(async () => {
+      await useIdeStore.getState().saveAllDirty();
+    });
+    expect(api.updateFile).not.toHaveBeenCalled();
+
+    // Revert to Saved explicitly restores saved code
+    act(() => {
+      useIdeStore.getState().revertActiveFileToSaved();
+    });
+    const afterRevert = useIdeStore.getState();
+    expect(getEffectiveFileContent(afterRevert.activeProject?.files?.[0], afterRevert.unsavedContent, afterRevert.clearedFileIds)).toContain(
+      'module adder',
+    );
   });
 });

@@ -46,9 +46,9 @@ export const DashboardPage: React.FC = () => {
     setCreating(true);
     try {
       const proj = await api.createProject({
-        name: type === 'rtl' ? 'New RTL Counter' : 'New Visual Circuit',
+        name: type === 'rtl' ? 'Untitled RTL Project' : 'New Visual Circuit',
         project_type: type,
-        template: type === 'rtl' ? 'counter' : undefined,
+        template: type === 'rtl' ? 'blank' : undefined,
         language_standard: data?.user?.settings.verilogStandard || '2005',
       });
       navigate(type === 'circuit' ? `/circuit/${proj.id}` : `/playground/${proj.id}`);
